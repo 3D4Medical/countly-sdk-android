@@ -21,7 +21,6 @@ THE SOFTWARE.
 */
 package ly.count.android.sdk;
 
-import android.util.Log;
 import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileInputStream;
@@ -50,8 +49,11 @@ public class ConnectionProcessor implements Runnable {
     private static final int CONNECT_TIMEOUT_IN_MILLISECONDS = 30000;
     private static final int READ_TIMEOUT_IN_MILLISECONDS = 30000;
 
-    private final CountlyStore store_;
-    private final DeviceId deviceId_;
+    private final StorageProvider storageProvider_;
+    private final DeviceIdProvider deviceIdProvider_;
+    final ConfigurationProvider configProvider_;
+
+    final RequestInfoProvider requestInfoProvider_;
     private final String serverURL_;
     private final SSLContext sslContext_;
 
@@ -59,18 +61,23 @@ public class ConnectionProcessor implements Runnable {
 
     protected static String salt;
 
+    ModuleLog L;
+
     private enum RequestResult {
         OK,         // success
-        RETRY,      // retry MAX_RETRIES_BEFORE_SLEEP before switching to SLEEP
-        REMOVE      // bad request, remove
+        RETRY       // retry MAX_RETRIES_BEFORE_SLEEP before switching to SLEEP
     }
 
-    ConnectionProcessor(final String serverURL, final CountlyStore store, final DeviceId deviceId, final SSLContext sslContext, final Map<String, String> requestHeaderCustomValues) {
+    ConnectionProcessor(final String serverURL, final StorageProvider storageProvider, final DeviceIdProvider deviceIdProvider, final ConfigurationProvider configProvider, final RequestInfoProvider requestInfoProvider, final SSLContext sslContext, final Map<String, String> requestHeaderCustomValues,
+        ModuleLog logModule) {
         serverURL_ = serverURL;
-        store_ = store;
-        deviceId_ = deviceId;
+        storageProvider_ = storageProvider;
+        deviceIdProvider_ = deviceIdProvider;
+        configProvider_ = configProvider;
         sslContext_ = sslContext;
         requestHeaderCustomValues_ = requestHeaderCustomValues;
+        requestInfoProvider_ = requestInfoProvider;
+        L = logModule;
     }
 
     synchronized public URLConnection urlConnectionForServerRequest(String requestData, final String customEndpoint) throws IOException {
@@ -79,15 +86,23 @@ public class ConnectionProcessor implements Runnable {
             urlEndpoint = customEndpoint;
         }
 
-        boolean usingHttpPost = (requestData.contains("&crash=") || requestData.length() >= 2048 || Countly.sharedInstance().isHttpPostForced());
+        boolean usingHttpPost = (requestData.contains("&crash=") || requestData.length() >= 2048 || requestInfoProvider_.isHttpPostForced());
 
+        long approximateDateSize = 0L;
         String urlStr = serverURL_ + urlEndpoint;
         if (usingHttpPost) {
-            requestData += "&checksum256=" + UtilsNetworking.sha256Hash(requestData + salt);
+            String checksum = UtilsNetworking.sha256Hash(requestData + salt);
+            requestData += "&checksum256=" + checksum;
+            approximateDateSize += requestData.length();
+            L.v("[Connection Processor] The following checksum was added:[" + checksum + "]");
         } else {
             urlStr += "?" + requestData;
-            urlStr += "&checksum256=" + UtilsNetworking.sha256Hash(requestData + salt);
+            String checksum = UtilsNetworking.sha256Hash(requestData + salt);
+            urlStr += "&checksum256=" + checksum;
+            L.v("[Connection Processor] The following checksum was added:[" + checksum + "]");
         }
+        approximateDateSize += urlStr.length();
+
         final URL url = new URL(urlStr);
         final HttpURLConnection conn;
         if (Countly.publicKeyPinCertificates == null && Countly.certificatePinCertificates == null) {
@@ -105,9 +120,7 @@ public class ConnectionProcessor implements Runnable {
 
         if (requestHeaderCustomValues_ != null) {
             //if there are custom header values, add them
-            if (Countly.sharedInstance().isLoggingEnabled()) {
-                Log.v(Countly.TAG, "[Connection Processor] Adding [" + requestHeaderCustomValues_.size() + "] custom header fields");
-            }
+            L.v("[Connection Processor] Adding [" + requestHeaderCustomValues_.size() + "] custom header fields");
             for (Map.Entry<String, String> entry : requestHeaderCustomValues_.entrySet()) {
                 String key = entry.getKey();
                 String value = entry.getValue();
@@ -117,13 +130,8 @@ public class ConnectionProcessor implements Runnable {
             }
         }
 
-        String picturePath = UserData.getPicturePathFromQuery(url);
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.v(Countly.TAG, "[Connection Processor] Got picturePath: " + picturePath);
-        }
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.v(Countly.TAG, "[Connection Processor] Using HTTP POST: [" + usingHttpPost + "] forced:[" + Countly.sharedInstance().isHttpPostForced() + "] length:[" + (requestData.length() >= 2048) + "] crash:[" + requestData.contains("&crash=") + "]");
-        }
+        String picturePath = ModuleUserProfile.getPicturePathFromQuery(url);
+        L.v("[Connection Processor] Got picturePath: " + picturePath);
         //Log.v(Countly.TAG, "Used url: " + urlStr);
         if (!picturePath.equals("")) {
             //Uploading files:
@@ -151,6 +159,7 @@ public class ConnectionProcessor implements Runnable {
             try {
                 while ((len = fileInputStream.read(buffer)) != -1) {
                     output.write(buffer, 0, len);
+                    approximateDateSize += len;
                 }
             } catch (IOException ex) {
                 ex.printStackTrace();
@@ -172,27 +181,44 @@ public class ConnectionProcessor implements Runnable {
                 writer.close();
                 os.close();
             } else {
-                if (Countly.sharedInstance().isLoggingEnabled()) {
-                    Log.v(Countly.TAG, "[Connection Processor] Using HTTP GET");
-                }
+                L.v("[Connection Processor] Using HTTP GET");
                 conn.setDoOutput(false);
             }
         }
+
+        //calculating header field size
+        int headerIndex = 0;
+        while (true) {
+            String key = conn.getHeaderFieldKey(headerIndex);
+            if (key == null) {
+                break;
+            }
+            String value = conn.getHeaderField(headerIndex++);
+            approximateDateSize += key.getBytes("US-ASCII").length + value.getBytes("US-ASCII").length + 2L;
+        }
+
+        L.v("[Connection Processor] Using HTTP POST: [" + usingHttpPost + "] forced:[" + requestInfoProvider_.isHttpPostForced()
+            + "] length:[" + (requestData.length() >= 2048) + "] crash:[" + requestData.contains("&crash=") + "] | Approx data size: [" + approximateDateSize + " B]");
         return conn;
     }
 
     @Override
     public void run() {
         while (true) {
-            final String[] storedEvents = store_.connections();
+            if (!configProvider_.getNetworkingEnabled()) {
+                L.w("[Connection Processor] run, Networking config is disabled, request queue skipped");
+                break;
+            }
+
+            final String[] storedEvents = storageProvider_.getRequests();
             int storedEventCount = storedEvents == null ? 0 : storedEvents.length;
 
-            if (Countly.sharedInstance().isLoggingEnabled()) {
+            if (L.logEnabled()) {
                 String msg = "[Connection Processor] Starting to run, there are [" + storedEventCount + "] requests stored";
                 if (storedEventCount == 0) {
-                    Log.v(Countly.TAG, msg);
+                    L.v(msg);
                 } else {
-                    Log.i(Countly.TAG, msg);
+                    L.i(msg);
                 }
             }
 
@@ -202,12 +228,10 @@ public class ConnectionProcessor implements Runnable {
             }
 
             // get first event from collection
-            if (deviceId_.getId() == null) {
+            if (deviceIdProvider_.getDeviceId() == null) {
                 // When device ID is supplied by OpenUDID or by Google Advertising ID.
                 // In some cases it might take time for them to initialize. So, just wait for it.
-                if (Countly.sharedInstance().isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Connection Processor] No Device ID available yet, skipping request " + storedEvents[0]);
-                }
+                L.i("[Connection Processor] No Device ID available yet, skipping request " + storedEvents[0]);
                 break;
             }
 
@@ -215,14 +239,12 @@ public class ConnectionProcessor implements Runnable {
             String temporaryIdTag = "&device_id=" + DeviceId.temporaryCountlyDeviceId;
             boolean containsTemporaryIdOverride = storedEvents[0].contains(temporaryIdOverrideTag);
             boolean containsTemporaryId = storedEvents[0].contains(temporaryIdTag);
-            if (containsTemporaryIdOverride || containsTemporaryId || deviceId_.temporaryIdModeEnabled()) {
+            if (containsTemporaryIdOverride || containsTemporaryId || deviceIdProvider_.isTemporaryIdEnabled()) {
                 //we are about to change ID to the temporary one or
                 //the internally set id is the temporary one
 
                 //abort and wait for exiting temporary mode
-                if (Countly.sharedInstance().isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Connection Processor] Temporary ID detected, stalling requests. Id override:[" + containsTemporaryIdOverride + "], tmp id tag:[" + containsTemporaryId + "], temp ID set:[" + deviceId_.temporaryIdModeEnabled() + "]");
-                }
+                L.i("[Connection Processor] Temporary ID detected, stalling requests. Id override:[" + containsTemporaryIdOverride + "], tmp id tag:[" + containsTemporaryId + "], temp ID set:[" + deviceIdProvider_.isTemporaryIdEnabled() + "]");
                 break;
             }
 
@@ -247,30 +269,28 @@ public class ConnectionProcessor implements Runnable {
                     final int endOfDeviceIdTag = storedEvents[0].indexOf("&device_id=") + "&device_id=".length();
                     newId = UtilsNetworking.urlDecodeString(storedEvents[0].substring(endOfDeviceIdTag));
 
-                    if (newId.equals(deviceId_.getId())) {
+                    if (newId.equals(deviceIdProvider_.getDeviceId())) {
                         // If the new device_id is the same as previous,
                         // we don't do anything to change it
 
                         eventData = storedEvents[0];
                         deviceIdChange = false;
 
-                        if (Countly.sharedInstance().isLoggingEnabled()) {
-                            Log.d(Countly.TAG, "[Connection Processor] Provided device_id is the same as the previous one used, nothing will be merged");
-                        }
+                        L.d("[Connection Processor] Provided device_id is the same as the previous one used, nothing will be merged");
                     } else {
                         //new device_id provided, make sure it will be merged
-                        eventData = storedEvents[0] + "&old_device_id=" + UtilsNetworking.urlEncodeString(deviceId_.getId());
+                        eventData = storedEvents[0] + "&old_device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId());
                     }
                 } else {
                     // this branch will be used in almost all requests.
                     // This just adds the device_id to them
 
                     newId = null;
-                    eventData = storedEvents[0] + "&device_id=" + UtilsNetworking.urlEncodeString(deviceId_.getId());
+                    eventData = storedEvents[0] + "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId());
                 }
             }
 
-            if (!(Countly.sharedInstance().isDeviceAppCrawler() && Countly.sharedInstance().ifShouldIgnoreCrawlers())) {
+            if (!(requestInfoProvider_.isDeviceAppCrawler() && requestInfoProvider_.ifShouldIgnoreCrawlers())) {
                 //continue with sending the request to the server
                 URLConnection conn = null;
                 InputStream connInputStream = null;
@@ -296,18 +316,14 @@ public class ConnectionProcessor implements Runnable {
                         responseString = Utils.inputStreamToString(connInputStream);
                     }
 
-                    if (Countly.sharedInstance().isLoggingEnabled()) {
-                        Log.d(Countly.TAG, "[Connection Processor] code:[" + responseCode + "], response:[" + responseString + "], request: " + eventData);
-                    }
+                    L.d("[Connection Processor] code:[" + responseCode + "], response:[" + responseString + "], response size:[" + responseString.length() + " B], request: " + eventData + ", url: " + serverURL_);
 
                     final RequestResult rRes;
 
                     if (responseCode >= 200 && responseCode < 300) {
 
                         if (responseString.isEmpty()) {
-                            if (Countly.sharedInstance().isLoggingEnabled()) {
-                                Log.v(Countly.TAG, "[Connection Processor] Response was empty, will retry");
-                            }
+                            L.v("[Connection Processor] Response was empty, will retry");
                             rRes = RequestResult.RETRY;
                         } else {
                             JSONObject jsonObject;
@@ -316,79 +332,66 @@ public class ConnectionProcessor implements Runnable {
                             } catch (JSONException ex) {
                                 //failed to parse, so not a valid json
                                 jsonObject = null;
+                                L.e("[Connection Processor] Failed to parse response [" + responseString + "].");
                             }
 
                             if (jsonObject == null) {
                                 //received unparseable response, retrying
-                                if (Countly.sharedInstance().isLoggingEnabled()) {
-                                    Log.v(Countly.TAG, "[Connection Processor] Response was a unknown, will retry");
-                                }
+                                L.v("[Connection Processor] Response was a unknown, will retry");
                                 rRes = RequestResult.RETRY;
                             } else {
                                 if (jsonObject.has("result")) {
                                     //contains result entry
-                                    if (Countly.sharedInstance().isLoggingEnabled()) {
-                                        Log.v(Countly.TAG, "[Connection Processor] Response was a success");
-                                    }
+                                    L.v("[Connection Processor] Response was a success");
                                     rRes = RequestResult.OK;
                                 } else {
-                                    if (Countly.sharedInstance().isLoggingEnabled()) {
-                                        Log.v(Countly.TAG, "[Connection Processor] Response does not contain 'result', will retry");
-                                    }
+                                    L.v("[Connection Processor] Response does not contain 'result', will retry");
                                     rRes = RequestResult.RETRY;
                                 }
                             }
                         }
                     } else if (responseCode >= 300 && responseCode < 400) {
                         //assume redirect
-                        if (Countly.sharedInstance().isLoggingEnabled()) {
-                            Log.d(Countly.TAG, "[Connection Processor] Encountered redirect, will retry");
-                        }
+                        L.d("[Connection Processor] Encountered redirect, will retry");
                         rRes = RequestResult.RETRY;
                     } else if (responseCode == 400 || responseCode == 404) {
-                        if (Countly.sharedInstance().isLoggingEnabled()) {
-                            Log.w(Countly.TAG, "[Connection Processor] Bad request, will still retry");
-                        }
+                        L.w("[Connection Processor] Bad request, will still retry");
                         rRes = RequestResult.RETRY;
                     } else if (responseCode > 400) {
                         //server down, try again later
-                        if (Countly.sharedInstance().isLoggingEnabled()) {
-                            Log.d(Countly.TAG, "[Connection Processor] Server is down, will retry");
-                        }
+                        L.d("[Connection Processor] Server is down, will retry");
                         rRes = RequestResult.RETRY;
                     } else {
-                        if (Countly.sharedInstance().isLoggingEnabled()) {
-                            Log.d(Countly.TAG, "[Connection Processor] Bad response code, will retry");
-                        }
+                        L.d("[Connection Processor] Bad response code, will retry");
                         rRes = RequestResult.RETRY;
                     }
 
-                    switch (rRes) {
-                        case OK:
-                            // successfully submitted event data to Count.ly server, so remove
-                            // this one from the stored events collection
-                            store_.removeConnection(storedEvents[0]);
+                    // an 'if' needs to be used here so that a 'switch' statement does not 'eat' the 'break' call
+                    // that is used to get out of the request loop
+                    if (rRes == RequestResult.OK) {
+                        // successfully submitted event data to Count.ly server, so remove
+                        // this one from the stored events collection
+                        storageProvider_.removeRequest(storedEvents[0]);
 
-                            if (deviceIdChange) {
-                                deviceId_.changeToDeveloperProvidedId(store_, newId);
+                        if (deviceIdChange) {
+                            if (newId != null && !newId.isEmpty()) {
+                                deviceIdProvider_.getDeviceIdInstance().changeToCustomId(newId);//todo needs to be refactored
+                            } else {
+                                L.e("[Connection Processor] Failed to change device ID with merging because the new ID was empty or null. [" + newId + "]");
                             }
+                        }
 
-                            if (deviceIdChange || deviceIdOverride) {
-                                Countly.sharedInstance().notifyDeviceIdChange();
-                            }
-                            break;
-                        case REMOVE:
-                            //bad request, will be removed
-                            store_.removeConnection(storedEvents[0]);
-                            break;
-                        case RETRY:
-                            // warning was logged above, stop processing, let next tick take care of retrying
-                            break;
+                        if (deviceIdChange || deviceIdOverride) {
+                            L.v("[Connection Processor] Device ID changed, change:[" + deviceIdChange + "] | override:[" + deviceIdOverride + "]");
+                            Countly.sharedInstance().notifyDeviceIdChange();//todo needs to be removed at some point
+                        }
+                    } else {
+                        // will retry later
+                        // warning was logged above, stop processing, let next tick take care of retrying
+                        break;
                     }
                 } catch (Exception e) {
-                    if (Countly.sharedInstance().isLoggingEnabled()) {
-                        Log.w(Countly.TAG, "[Connection Processor] Got exception while trying to submit event data: [" + eventData + "] [" + e + "]");
-                    }
+                    L.w("[Connection Processor] Got exception while trying to submit event data: [" + eventData + "] [" + e + "]");
                     // if exception occurred, stop processing, let next tick take care of retrying
                     break;
                 } finally {
@@ -406,26 +409,20 @@ public class ConnectionProcessor implements Runnable {
                 }
             } else {
                 //device is identified as a app crawler and nothing is sent to the server
-                if (Countly.sharedInstance().isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Connection Processor] Device identified as a app crawler, skipping request " + storedEvents[0]);
-                }
+                L.i("[Connection Processor] Device identified as a app crawler, skipping request " + storedEvents[0]);
 
                 //remove stored data
-                store_.removeConnection(storedEvents[0]);
+                storageProvider_.removeRequest(storedEvents[0]);
             }
         }
     }
 
-    // for unit testing
     String getServerURL() {
         return serverURL_;
     }
 
-    CountlyStore getCountlyStore() {
-        return store_;
-    }
-
-    DeviceId getDeviceId() {
-        return deviceId_;
+    // for unit testing
+    StorageProvider getCountlyStore() {
+        return storageProvider_;
     }
 }

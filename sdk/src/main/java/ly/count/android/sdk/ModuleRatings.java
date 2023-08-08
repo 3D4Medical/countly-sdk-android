@@ -7,7 +7,6 @@ import android.content.DialogInterface;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.Log;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.webkit.WebResourceRequest;
@@ -15,14 +14,14 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.RatingBar;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import java.util.HashMap;
 import java.util.Map;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 public class ModuleRatings extends ModuleBase {
-    static final String STAR_RATING_EVENT_KEY = "[CLY]_star_rating";
-
     //star rating
     StarRatingCallback starRatingCallback_;// saved callback that is used for automatic star rating
     boolean showStarRatingDialogOnFirstActivity = false;
@@ -30,63 +29,50 @@ public class ModuleRatings extends ModuleBase {
     final Ratings ratingsInterface;
 
     ModuleRatings(Countly cly, CountlyConfig config) {
-        super(cly);
-
-        if (_cly.isLoggingEnabled()) {
-            Log.v(Countly.TAG, "[ModuleRatings] Initialising");
-        }
+        super(cly, config);
+        L.v("[ModuleRatings] Initialising");
 
         starRatingCallback_ = config.starRatingCallback;
-        setStarRatingInitConfig(config.countlyStore, config.starRatingSessionLimit, config.starRatingTextTitle, config.starRatingTextMessage, config.starRatingTextDismiss);
-        setIfRatingDialogIsCancellableInternal(config.countlyStore, config.starRatingDialogIsCancellable);
-        setShowDialogAutomatically(config.countlyStore, config.starRatingShownAutomatically);
-        setStarRatingDisableAskingForEachAppVersion(config.countlyStore, config.starRatingDisableAskingForEachAppVersion);
+        setStarRatingInitConfig(config.starRatingSessionLimit, config.starRatingTextTitle, config.starRatingTextMessage, config.starRatingTextDismiss);
+        setIfRatingDialogIsCancellableInternal(config.starRatingDialogIsCancellable);
+        setShowDialogAutomatically(config.starRatingShownAutomatically);
+        setStarRatingDisableAskingForEachAppVersion(config.starRatingDisableAskingForEachAppVersion);
 
         ratingsInterface = new Ratings();
     }
 
     void recordManualRatingInternal(String widgetId, int rating, String email, String comment, boolean userCanBeContacted) {
-        if (_cly.isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleRatings] Calling recordManualRatingInternal");
-        }
+        L.d("[ModuleRatings] Calling recordManualRatingInternal");
 
-        if (!Countly.sharedInstance().getConsent(Countly.CountlyFeatureNames.starRating)) {
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.starRating)) {
             return;
         }
 
         if (widgetId == null) {
-            if (_cly.isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[ModuleRatings] recordManualRatingInternal, provided widget ID is null, returning");
-            }
+            L.e("[ModuleRatings] recordManualRatingInternal, provided widget ID is null, returning");
             return;
         }
 
         if (widgetId.isEmpty()) {
-            if (_cly.isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[ModuleRatings] recordManualRatingInternal, provided widget ID is empty, returning");
-            }
+            L.e("[ModuleRatings] recordManualRatingInternal, provided widget ID is empty, returning");
             return;
         }
 
-        if (rating < 0) {
-            rating = 0;
+        if (rating < 1) {
+            rating = 1;
 
-            if (_cly.isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[ModuleRatings] recordManualRatingInternal, given rating too low, defaulting to 0");
-            }
+            L.d("[ModuleRatings] recordManualRatingInternal, given rating too low, defaulting to 1");
         }
 
         if (rating > 5) {
             rating = 5;
 
-            if (_cly.isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[ModuleRatings] recordManualRatingInternal, given rating too high, defaulting to 5");
-            }
+            L.d("[ModuleRatings] recordManualRatingInternal, given rating too high, defaulting to 5");
         }
 
         Map<String, Object> segm = new HashMap<>();
         segm.put("platform", "android");
-        segm.put("app_version", DeviceInfo.getAppVersion(_cly.context_));
+        segm.put("app_version", deviceInfo.mp.getAppVersion(_cly.context_));
         segm.put("rating", "" + rating);
         segm.put("widget_id", widgetId);
         segm.put("contactMe", userCanBeContacted);
@@ -99,7 +85,7 @@ public class ModuleRatings extends ModuleBase {
             segm.put("comment", comment);
         }
 
-        _cly.moduleEvents.recordEventInternal(ModuleRatings.STAR_RATING_EVENT_KEY, segm, 1, 0, 0, null, true);
+        eventProvider.recordEventInternal(ModuleFeedback.RATING_EVENT_KEY, segm, 1, 0, 0, null, null);
     }
 
     /**
@@ -107,8 +93,8 @@ public class ModuleRatings extends ModuleBase {
      *
      * @param srp
      */
-    private void saveStarRatingPreferences(final CountlyStore cs, final StarRatingPreferences srp) {
-        cs.setStarRatingPreferences(srp.toJSON().toString());
+    private void saveStarRatingPreferences(final StarRatingPreferences srp) {
+        storageProvider.setStarRatingPreferences(srp.toJSON().toString());
     }
 
     /**
@@ -119,8 +105,8 @@ public class ModuleRatings extends ModuleBase {
      * @param starRatingTextMessage provided message
      * @param starRatingTextDismiss provided dismiss text
      */
-    void setStarRatingInitConfig(final CountlyStore cs, final int limit, final String starRatingTextTitle, final String starRatingTextMessage, final String starRatingTextDismiss) {
-        StarRatingPreferences srp = loadStarRatingPreferences(cs);
+    void setStarRatingInitConfig(final int limit, final String starRatingTextTitle, final String starRatingTextMessage, final String starRatingTextDismiss) {
+        StarRatingPreferences srp = loadStarRatingPreferences(storageProvider);
 
         if (limit >= 0) {
             srp.sessionLimit = limit;
@@ -138,7 +124,7 @@ public class ModuleRatings extends ModuleBase {
             srp.dialogTextDismiss = starRatingTextDismiss;
         }
 
-        saveStarRatingPreferences(cs, srp);
+        saveStarRatingPreferences(srp);
     }
 
     /**
@@ -146,14 +132,14 @@ public class ModuleRatings extends ModuleBase {
      *
      * @param shouldShow
      */
-    void setShowDialogAutomatically(final CountlyStore cs, final boolean shouldShow) {
-        StarRatingPreferences srp = loadStarRatingPreferences(cs);
+    void setShowDialogAutomatically(final boolean shouldShow) {
+        StarRatingPreferences srp = loadStarRatingPreferences(storageProvider);
         srp.automaticRatingShouldBeShown = shouldShow;
-        saveStarRatingPreferences(cs, srp);
+        saveStarRatingPreferences(srp);
     }
 
     boolean getIfStarRatingShouldBeShownAutomatically() {
-        StarRatingPreferences srp = loadStarRatingPreferences(_cly.eventQueue_.getCountlyStore());
+        StarRatingPreferences srp = loadStarRatingPreferences(_cly.countlyStore);
         return srp.automaticRatingShouldBeShown;
     }
 
@@ -164,10 +150,10 @@ public class ModuleRatings extends ModuleBase {
      *
      * @param disableAsking if set true, will not show star rating for every new app version
      */
-    void setStarRatingDisableAskingForEachAppVersion(final CountlyStore cs, final boolean disableAsking) {
-        StarRatingPreferences srp = loadStarRatingPreferences(cs);
+    void setStarRatingDisableAskingForEachAppVersion(final boolean disableAsking) {
+        StarRatingPreferences srp = loadStarRatingPreferences(storageProvider);
         srp.disabledAutomaticForNewVersions = disableAsking;
-        saveStarRatingPreferences(cs, srp);
+        saveStarRatingPreferences(srp);
     }
 
     /**
@@ -176,10 +162,10 @@ public class ModuleRatings extends ModuleBase {
      * @param context android context
      * @param starRatingCallback
      */
-    void registerAppSession(final Context context, final CountlyStore cs, final StarRatingCallback starRatingCallback) {
-        StarRatingPreferences srp = loadStarRatingPreferences(cs);
+    void registerAppSession(final Context context, final StarRatingCallback starRatingCallback) {
+        StarRatingPreferences srp = loadStarRatingPreferences(storageProvider);
 
-        String currentAppVersion = DeviceInfo.getAppVersion(context);
+        String currentAppVersion = deviceInfo.mp.getAppVersion(context);
 
         //a new app version is released, reset all counters
         //if we show the rating once per apps lifetime, don't reset the counters
@@ -194,14 +180,14 @@ public class ModuleRatings extends ModuleBase {
             showStarRatingDialogOnFirstActivity = true;
         }
 
-        saveStarRatingPreferences(cs, srp);
+        saveStarRatingPreferences(srp);
     }
 
     /**
      * Returns the session limit set for automatic star rating
      */
-    static int getAutomaticStarRatingSessionLimitInternal(final CountlyStore cs) {
-        StarRatingPreferences srp = loadStarRatingPreferences(cs);
+    static int getAutomaticStarRatingSessionLimitInternal(final StorageProvider sp) {
+        StarRatingPreferences srp = loadStarRatingPreferences(sp);
         return srp.sessionLimit;
     }
 
@@ -210,18 +196,18 @@ public class ModuleRatings extends ModuleBase {
      *
      * @return
      */
-    int getCurrentVersionsSessionCountInternal(final CountlyStore cs) {
-        StarRatingPreferences srp = loadStarRatingPreferences(cs);
+    int getCurrentVersionsSessionCountInternal(final StorageProvider sp) {
+        StarRatingPreferences srp = loadStarRatingPreferences(sp);
         return srp.sessionAmount;
     }
 
     /**
      * Set the automatic star rating session count back to 0
      */
-    void clearAutomaticStarRatingSessionCountInternal(final CountlyStore cs) {
-        StarRatingPreferences srp = loadStarRatingPreferences(cs);
+    void clearAutomaticStarRatingSessionCountInternal() {
+        StarRatingPreferences srp = loadStarRatingPreferences(storageProvider);
         srp.sessionAmount = 0;
-        saveStarRatingPreferences(cs, srp);
+        saveStarRatingPreferences(srp);
     }
 
     /**
@@ -229,10 +215,10 @@ public class ModuleRatings extends ModuleBase {
      *
      * @param isCancellable
      */
-    void setIfRatingDialogIsCancellableInternal(final CountlyStore cs, final boolean isCancellable) {
-        StarRatingPreferences srp = loadStarRatingPreferences(cs);
+    void setIfRatingDialogIsCancellableInternal(final boolean isCancellable) {
+        StarRatingPreferences srp = loadStarRatingPreferences(storageProvider);
         srp.isDialogCancellable = isCancellable;
-        saveStarRatingPreferences(cs, srp);
+        saveStarRatingPreferences(srp);
     }
 
     /**
@@ -284,9 +270,7 @@ public class ModuleRatings extends ModuleBase {
                 json.put(KEY_DIALOG_TEXT_MESSAGE, dialogTextMessage);
                 json.put(KEY_DIALOG_TEXT_DISMISS, dialogTextDismiss);
             } catch (JSONException e) {
-                if (Countly.sharedInstance().isLoggingEnabled()) {
-                    Log.w(Countly.TAG, "Got exception converting an StarRatingPreferences to JSON", e);
-                }
+                Countly.sharedInstance().L.w("Got exception converting an StarRatingPreferences to JSON", e);
             }
 
             return json;
@@ -325,9 +309,7 @@ public class ModuleRatings extends ModuleBase {
                         srp.dialogTextDismiss = json.getString(KEY_DIALOG_TEXT_DISMISS);
                     }
                 } catch (JSONException e) {
-                    if (Countly.sharedInstance().isLoggingEnabled()) {
-                        Log.w(Countly.TAG, "Got exception converting JSON to a StarRatingPreferences", e);
-                    }
+                    Countly.sharedInstance().L.w("Got exception converting JSON to a StarRatingPreferences", e);
                 }
             }
 
@@ -341,18 +323,19 @@ public class ModuleRatings extends ModuleBase {
      * @param context android context
      * @param callback
      */
-    void showStarRatingInternal(final Context context, final CountlyStore cs, final StarRatingCallback callback) {
-        StarRatingPreferences srp = loadStarRatingPreferences(cs);
+    void showStarRatingInternal(final Context context, final StarRatingCallback callback) {
+        StarRatingPreferences srp = loadStarRatingPreferences(storageProvider);
         showStarRatingCustom(context, srp.dialogTextTitle, srp.dialogTextMessage, srp.dialogTextDismiss, srp.isDialogCancellable, callback);
     }
 
     /**
      * Returns a object with the loaded preferences
+     * TODO make this non static
      *
      * @return
      */
-    static StarRatingPreferences loadStarRatingPreferences(final CountlyStore cs) {
-        String srpString = cs.getStarRatingPreferences();
+    static StarRatingPreferences loadStarRatingPreferences(final StorageProvider sp) {
+        String srpString = sp.getStarRatingPreferences();
         StarRatingPreferences srp;
 
         if (!srpString.equals("")) {
@@ -380,11 +363,9 @@ public class ModuleRatings extends ModuleBase {
      * @param isCancellable
      * @param callback
      */
-    void showStarRatingCustom(final Context context, final String title, final String message, final String cancelText, final boolean isCancellable, final StarRatingCallback callback) {
+    void showStarRatingCustom(@NonNull final Context context, final String title, final String message, final String cancelText, final boolean isCancellable, @Nullable final StarRatingCallback callback) {
         if (!(context instanceof Activity)) {
-            if (Countly.sharedInstance().isLoggingEnabled()) {
-                Log.e(Countly.TAG, "[ModuleRatings] Can't show star rating dialog, the provided context is not based off a activity");
-            }
+            L.e("[ModuleRatings] Can't show star rating dialog, the provided context is not based off a activity");
 
             return;
         }
@@ -424,13 +405,13 @@ public class ModuleRatings extends ModuleBase {
             public void onRatingChanged(RatingBar ratingBar, float v, boolean b) {
                 int rating = (int) v;
 
-                if (Countly.sharedInstance().getConsent(Countly.CountlyFeatureNames.starRating)) {
+                if (consentProvider.getConsent(Countly.CountlyFeatureNames.starRating)) {
                     Map<String, Object> segm = new HashMap<>();
                     segm.put("platform", "android");
-                    segm.put("app_version", DeviceInfo.getAppVersion(context));
+                    segm.put("app_version", deviceInfo.mp.getAppVersion(context));
                     segm.put("rating", "" + rating);
 
-                    Countly.sharedInstance().recordEvent(ModuleRatings.STAR_RATING_EVENT_KEY, segm, 1);
+                    eventProvider.recordEventInternal(ModuleFeedback.RATING_EVENT_KEY, segm, 1, 0, 0, null, null);
                 }
 
                 dialog.dismiss();
@@ -443,16 +424,14 @@ public class ModuleRatings extends ModuleBase {
 
     /// Countly webDialog user rating
 
-    synchronized void showFeedbackPopupInternal(final String widgetId, final String closeButtonText, final Activity activity, final FeedbackRatingCallback devCallback) {
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleRatings] Showing Feedback popup for widget id: [" + widgetId + "]");
-        }
+    synchronized void showFeedbackPopupInternal(@Nullable final String widgetId, @Nullable final String closeButtonText, @Nullable final Activity activity, @Nullable final FeedbackRatingCallback devCallback) {
+        L.d("[ModuleRatings] Showing Feedback popup for widget id: [" + widgetId + "]");
 
         if (widgetId == null || widgetId.isEmpty()) {
             if (devCallback != null) {
                 devCallback.callback("Countly widgetId cannot be null or empty");
             }
-            Log.e(Countly.TAG, "[ModuleRatings] Countly widgetId cannot be null or empty");
+            L.e("[ModuleRatings] Countly widgetId cannot be null or empty");
             return;
         }
 
@@ -460,11 +439,11 @@ public class ModuleRatings extends ModuleBase {
             if (devCallback != null) {
                 devCallback.callback("When showing feedback popup, Activity can't be null");
             }
-            Log.e(Countly.TAG, "[ModuleRatings] When showing feedback popup, Activity can't be null");
+            L.e("[ModuleRatings] When showing feedback popup, Activity can't be null");
             return;
         }
 
-        if (!_cly.getConsent(Countly.CountlyFeatureNames.starRating)) {
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.starRating)) {
             if (devCallback != null) {
                 devCallback.callback("Consent is not granted");
             }
@@ -486,34 +465,29 @@ public class ModuleRatings extends ModuleBase {
             deviceIsPhone = false;
         }
 
-        String requestData = _cly.connectionQueue_.prepareRatingWidgetRequest(widgetId);
-        final String ratingWidgetUrl = _cly.connectionQueue_.getServerURL() + "/feedback?widget_id=" + widgetId +
-            "&device_id=" + UtilsNetworking.urlEncodeString(_cly.connectionQueue_.getDeviceId().getId()) +
-            "&app_key=" + UtilsNetworking.urlEncodeString(_cly.connectionQueue_.getAppKey());
+        String requestData = requestQueueProvider.prepareRatingWidgetRequest(widgetId);
+        final String ratingWidgetUrl = baseInfoProvider.getServerURL() + "/feedback?widget_id=" + widgetId +
+            "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider.getDeviceId()) +
+            "&app_key=" + UtilsNetworking.urlEncodeString(baseInfoProvider.getAppKey());
 
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleRatings] rating widget url :[" + ratingWidgetUrl + "]");
-        }
+        L.d("[ModuleRatings] rating widget url :[" + ratingWidgetUrl + "]");
 
-        ConnectionProcessor cp = _cly.connectionQueue_.createConnectionProcessor();
+        ConnectionProcessor cp = requestQueueProvider.createConnectionProcessor();
+        final boolean networkingIsEnabled = cp.configProvider_.getNetworkingEnabled();
 
-        (new ImmediateRequestMaker()).execute(requestData, "/o/feedback/widget", cp, false, new ImmediateRequestMaker.InternalFeedbackRatingCallback() {
+        (new ImmediateRequestMaker()).doWork(requestData, "/o/feedback/widget", cp, false, networkingIsEnabled, new ImmediateRequestMaker.InternalImmediateRequestCallback() {
             @Override
             public void callback(JSONObject checkResponse) {
                 if (checkResponse == null) {
-                    if (Countly.sharedInstance().isLoggingEnabled()) {
-                        Log.d(Countly.TAG, "[ModuleRatings] Not possible to show Feedback popup for widget id: [" + widgetId + "], probably a lack of connection to the server");
-                    }
+                    L.d("[ModuleRatings] Not possible to show Feedback popup for widget id: [" + widgetId + "], probably a lack of connection to the server");
                     if (devCallback != null) {
-                        devCallback.callback("Not possible to show Rating popup, probably no internet connection");
+                        devCallback.callback("Not possible to show Rating popup, probably no internet connection or wrong widget id");
                     }
                     return;
                 }
 
                 if (!checkResponse.has("target_devices")) {
-                    if (Countly.sharedInstance().isLoggingEnabled()) {
-                        Log.d(Countly.TAG, "[ModuleRatings] Not possible to show Feedback popup for widget id: [" + widgetId + "], probably using a widget_id not intended for the rating widget");
-                    }
+                    L.d("[ModuleRatings] Not possible to show Feedback popup for widget id: [" + widgetId + "], probably using a widget_id not intended for the rating widget");
                     if (devCallback != null) {
                         devCallback.callback("Not possible to show Rating popup, probably using a widget_id not intended for the rating widget");
                     }
@@ -529,16 +503,12 @@ public class ModuleRatings extends ModuleBase {
 
                     if ((deviceIsPhone && showOnPhone) || (deviceIsTablet && showOnTablet) || (deviceIsTv && showOnTv)) {
                         //it's possible to show the rating window on this device
-                        if (Countly.sharedInstance().isLoggingEnabled()) {
-                            Log.d(Countly.TAG, "[ModuleRatings] Showing Feedback popup for widget id: [" + widgetId + "]");
-                        }
+                        L.d("[ModuleRatings] Showing Feedback popup for widget id: [" + widgetId + "]");
 
                         Handler handler = new Handler(Looper.getMainLooper());
                         handler.post(new Runnable() {
                             public void run() {
-                                if (Countly.sharedInstance().isLoggingEnabled()) {
-                                    Log.d(Countly.TAG, "[ModuleRatings] Calling on main thread");
-                                }
+                                L.d("[ModuleRatings] Calling on main thread");
 
                                 RatingDialogWebView webView = new RatingDialogWebView(activity);
                                 webView.getSettings().setJavaScriptEnabled(true);
@@ -547,7 +517,14 @@ public class ModuleRatings extends ModuleBase {
                                 AlertDialog.Builder builder = new AlertDialog.Builder(activity);
                                 builder.setView(webView);
                                 if (closeButtonText != null && !closeButtonText.isEmpty()) {
-                                    builder.setNeutralButton(closeButtonText, null);
+                                    builder.setNeutralButton(closeButtonText, new DialogInterface.OnClickListener() {
+                                        @Override public void onClick(DialogInterface dialog, int which) {
+                                            L.d("[ModuleRatings] Calling callback from 'close' button");
+                                            if (devCallback != null) {
+                                                devCallback.callback(null);
+                                            }
+                                        }
+                                    });
                                 }
                                 builder.show();
                             }
@@ -558,16 +535,10 @@ public class ModuleRatings extends ModuleBase {
                         }
                     }
                 } catch (JSONException e) {
-                    if (Countly.sharedInstance().isLoggingEnabled()) {
-                        Log.d(Countly.TAG, "[ModuleRatings] Encountered a issue while trying to parse the results of the widget config");
-                    }
-
-                    if (Countly.sharedInstance().isLoggingEnabled()) {
-                        e.printStackTrace();
-                    }
+                    L.e("[ModuleRatings] Encountered a issue while trying to parse the results of the widget config", e);
                 }
             }
-        });
+        }, L);
     }
 
     static class RatingDialogWebView extends WebView {
@@ -587,14 +558,14 @@ public class ModuleRatings extends ModuleBase {
     static class FeedbackDialogWebViewClient extends WebViewClient {
         @Override
         public WebResourceResponse shouldInterceptRequest(WebView view, String url) {
-            Log.i(Countly.TAG, "attempting to load resource: " + url);
+            //Countly.sharedInstance().L.i("attempting to load resource: " + url);
             return null;
         }
 
         @Override
         public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                Log.i(Countly.TAG, "attempting to load resource: " + request.getUrl());
+                //Countly.sharedInstance().L.i("attempting to load resource: " + request.getUrl());
             }
             return null;
         }
@@ -603,23 +574,22 @@ public class ModuleRatings extends ModuleBase {
     @Override
     void callbackOnActivityResumed(Activity activity) {
         if (showStarRatingDialogOnFirstActivity) {
-            CountlyStore cs = _cly.connectionQueue_.getCountlyStore();
-            StarRatingPreferences srp = loadStarRatingPreferences(cs);
+            StarRatingPreferences srp = loadStarRatingPreferences(storageProvider);
             srp.isShownForCurrentVersion = true;
             srp.automaticHasBeenShown = true;
 
-            showStarRatingInternal(activity, cs, starRatingCallback_);
+            showStarRatingInternal(activity, starRatingCallback_);
 
-            saveStarRatingPreferences(cs, srp);
+            saveStarRatingPreferences(srp);
             showStarRatingDialogOnFirstActivity = false;
         }
     }
 
     @Override
-    void initFinished(CountlyConfig config) {
+    void initFinished(@NonNull CountlyConfig config) {
         //do star rating related things
-        if (_cly.getConsent(Countly.CountlyFeatureNames.starRating)) {
-            registerAppSession(config.context, config.countlyStore, starRatingCallback_);
+        if (consentProvider.getConsent(Countly.CountlyFeatureNames.starRating)) {
+            registerAppSession(config.context, starRatingCallback_);
         }
     }
 
@@ -630,19 +600,32 @@ public class ModuleRatings extends ModuleBase {
 
     public class Ratings {
         /**
-         * Record user rating manually without showing any message dialog.
+         * Record user rating widget manually without showing any message dialog.
          *
          * @param widgetId widget ID to which this rating will be tied. You get it from the dashboard
-         * @param rating value from 0 to 5 that will be set as the rating value
+         * @param rating value from 1 to 5 that will be set as the rating value
+         * @param email email of the user
+         * @param comment comment set by the user
+         * @param userCanBeContacted set true if the user wants you to contact him
+         * @deprecated use 'recordRatingWidgetWithID' in place of this call
+         */
+        public void recordManualRating(String widgetId, int rating, String email, String comment, boolean userCanBeContacted) {
+            L.i("[Ratings] Calling recordManualRating");
+            recordRatingWidgetWithID(widgetId, rating, email, comment, userCanBeContacted);
+        }
+
+        /**
+         * Record user rating widget manually without showing any message dialog.
+         *
+         * @param widgetId widget ID to which this rating will be tied. You get it from the dashboard
+         * @param rating value from 1 to 5 that will be set as the rating value
          * @param email email of the user
          * @param comment comment set by the user
          * @param userCanBeContacted set true if the user wants you to contact him
          */
-        public void recordManualRating(String widgetId, int rating, String email, String comment, boolean userCanBeContacted) {
+        public void recordRatingWidgetWithID(String widgetId, int rating, String email, String comment, boolean userCanBeContacted) {
             synchronized (_cly) {
-                if (_cly.isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Ratings] Calling recordManualRating");
-                }
+                L.i("[Ratings] Calling recordRatingWidgetWithID");
 
                 if (widgetId == null || widgetId.isEmpty()) {
                     throw new IllegalStateException("A valid widgetID must be provided. The current one is either null or empty");
@@ -656,13 +639,21 @@ public class ModuleRatings extends ModuleBase {
          * Show the rating dialog to the user
          *
          * @param widgetId ID that identifies this dialog
-         * @return
+         * @deprecated use 'presentRatingWidgetWithID' in place of this call
          */
         public void showFeedbackPopup(final String widgetId, final String closeButtonText, final Activity activity, final FeedbackRatingCallback callback) {
+            L.i("[Ratings] Calling showFeedbackPopup");
+            presentRatingWidgetWithID(widgetId, closeButtonText, activity, callback);
+        }
+
+        /**
+         * Show the rating widget dialog to the user
+         *
+         * @param widgetId ID that identifies this dialog
+         */
+        public void presentRatingWidgetWithID(final String widgetId, final String closeButtonText, final Activity activity, final FeedbackRatingCallback callback) {
             synchronized (_cly) {
-                if (_cly.isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Ratings] Calling showFeedbackPopup");
-                }
+                L.i("[Ratings] Calling presentRatingWidgetWithID");
 
                 showFeedbackPopupInternal(widgetId, closeButtonText, activity, callback);
             }
@@ -676,15 +667,13 @@ public class ModuleRatings extends ModuleBase {
          */
         public void showStarRating(Activity activity, StarRatingCallback callback) {
             synchronized (_cly) {
-                if (_cly.isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Ratings] Calling showStarRating");
-                }
+                L.i("[Ratings] Calling showStarRating");
 
-                if (!_cly.getConsent(Countly.CountlyFeatureNames.starRating)) {
+                if (!consentProvider.getConsent(Countly.CountlyFeatureNames.starRating)) {
                     return;
                 }
 
-                showStarRatingInternal(activity, _cly.connectionQueue_.getCountlyStore(), callback);
+                showStarRatingInternal(activity, callback);
             }
         }
 
@@ -695,11 +684,9 @@ public class ModuleRatings extends ModuleBase {
          */
         public int getCurrentVersionsSessionCount() {
             synchronized (_cly) {
-                int sessionCount = getCurrentVersionsSessionCountInternal(_cly.connectionQueue_.getCountlyStore());
+                int sessionCount = getCurrentVersionsSessionCountInternal(_cly.countlyStore);
 
-                if (_cly.isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Ratings] Getting star rating current version session count: [" + sessionCount + "]");
-                }
+                L.i("[Ratings] Getting star rating current version session count: [" + sessionCount + "]");
 
                 return sessionCount;
             }
@@ -710,11 +697,9 @@ public class ModuleRatings extends ModuleBase {
          */
         public void clearAutomaticStarRatingSessionCount() {
             synchronized (_cly) {
-                if (_cly.isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Ratings] Clearing star rating session count");
-                }
+                L.i("[Ratings] Clearing star rating session count");
 
-                clearAutomaticStarRatingSessionCountInternal(_cly.connectionQueue_.getCountlyStore());
+                clearAutomaticStarRatingSessionCountInternal();
             }
         }
 
@@ -723,11 +708,9 @@ public class ModuleRatings extends ModuleBase {
          */
         public int getAutomaticStarRatingSessionLimit() {
             synchronized (_cly) {
-                int sessionLimit = ModuleRatings.getAutomaticStarRatingSessionLimitInternal(_cly.connectionQueue_.getCountlyStore());
+                int sessionLimit = ModuleRatings.getAutomaticStarRatingSessionLimitInternal(_cly.countlyStore);
 
-                if (_cly.isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Ratings] Getting automatic star rating session limit: [" + sessionLimit + "]");
-                }
+                L.i("[Ratings] Getting automatic star rating session limit: [" + sessionLimit + "]");
 
                 return sessionLimit;
             }

@@ -1,6 +1,5 @@
 package ly.count.android.sdk;
 
-import android.util.Log;
 import java.io.UnsupportedEncodingException;
 import java.net.MalformedURLException;
 import java.net.URL;
@@ -20,6 +19,23 @@ public class UtilsNetworking {
         }
 
         return result;
+    }
+
+    protected static String encodedArrayBuilder(String[] args) {
+        StringBuilder encodedUrlBuilder = new StringBuilder();
+
+        encodedUrlBuilder.append("[");
+
+        for (int i = 0; i < args.length; i++) {
+            encodedUrlBuilder.append('"').append(args[i]).append('"');
+            if (i < args.length - 1) {
+                encodedUrlBuilder.append(", ");
+            }
+        }
+
+        encodedUrlBuilder.append("]");
+
+        return encodedUrlBuilder.toString();
     }
 
     protected static String urlDecodeString(String givenValue) {
@@ -45,9 +61,7 @@ public class UtilsNetworking {
             // This is ~55x faster than looping and String.formating()
             hash = bytesToHex(bytes);
         } catch (Throwable e) {
-            if (Countly.sharedInstance().isLoggingEnabled()) {
-                Log.e(Countly.TAG, "Cannot tamper-protect params", e);
-            }
+            Countly.sharedInstance().L.e("Cannot tamper-protect params", e);
         }
         return hash;
     }

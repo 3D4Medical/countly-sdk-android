@@ -1,7 +1,6 @@
 package ly.count.android.sdk;
 
 import android.os.AsyncTask;
-import android.util.Log;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -12,16 +11,22 @@ import org.json.JSONObject;
 /**
  * Async task for making immediate server requests
  */
-class ImmediateRequestMaker extends AsyncTask<Object, Void, JSONObject> {
+class ImmediateRequestMaker extends AsyncTask<Object, Void, JSONObject> implements ImmediateRequestI {
 
     /**
      * Used for callback from async task
      */
-    protected static interface InternalFeedbackRatingCallback {
+    protected interface InternalImmediateRequestCallback {
         void callback(JSONObject checkResponse);
     }
 
-    InternalFeedbackRatingCallback callback;
+    InternalImmediateRequestCallback callback;
+    ModuleLog L;
+
+    @Override
+    public void doWork(String requestData, String customEndpoint, ConnectionProcessor cp, boolean requestShouldBeDelayed, boolean networkingIsEnabled, InternalImmediateRequestCallback callback, ModuleLog log) {
+        this.execute(requestData, customEndpoint, cp, requestShouldBeDelayed, networkingIsEnabled, callback, log);
+    }
 
     /**
      * params fields:
@@ -29,39 +34,42 @@ class ImmediateRequestMaker extends AsyncTask<Object, Void, JSONObject> {
      * 1 - custom endpoint
      * 2 - connection processor
      * 3 - requestShouldBeDelayed
-     * 4 - callback
+     * 4 - networkingIsEnabled
+     * 5 - callback
+     * 6 - log module
      */
     protected JSONObject doInBackground(Object... params) {
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.v(Countly.TAG, "[ImmediateRequestMaker] Starting request");
-        }
         final String requestData = (String) params[0];
         final String customEndpoint = (String) params[1];
         final ConnectionProcessor cp = (ConnectionProcessor) params[2];
         final boolean requestShouldBeDelayed = (boolean) params[3];
-        callback = (InternalFeedbackRatingCallback) params[4];
+        final boolean networkingIsEnabled = (boolean) params[4];
+        callback = (InternalImmediateRequestCallback) params[5];
+        L = (ModuleLog) params[6];
+
+        if (!networkingIsEnabled) {
+            L.w("[ImmediateRequestMaker] ImmediateRequestMaker, Networking config is disabled, request cancelled. Endpoint[" + customEndpoint + "] request[" + requestData + "]");
+
+            return null;
+        }
+
+        L.v("[ImmediateRequestMaker] Starting request");
 
         HttpURLConnection connection = null;
         BufferedReader reader = null;
         boolean wasSuccess = true;
 
         try {
-            if (Countly.sharedInstance().isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[ImmediateRequestMaker] delayed[" + requestShouldBeDelayed + "] hasCallback[" + (callback != null) + "] endpoint[" + customEndpoint + "] request[" + requestData + "]");
-            }
+            L.d("[ImmediateRequestMaker] delayed[" + requestShouldBeDelayed + "] hasCallback[" + (callback != null) + "] endpoint[" + customEndpoint + "] request[" + requestData + "] url[" + cp.getServerURL() + "]");
 
             if (requestShouldBeDelayed) {
                 //used in cases after something has to be done after a device id change
-                if (Countly.sharedInstance().isLoggingEnabled()) {
-                    Log.v(Countly.TAG, "[ImmediateRequestMaker] request should be delayed, waiting for 0.5 seconds");
-                }
+                L.v("[ImmediateRequestMaker] request should be delayed, waiting for 0.5 seconds");
 
                 try {
                     Thread.sleep(500);
                 } catch (InterruptedException e) {
-                    if (Countly.sharedInstance().isLoggingEnabled()) {
-                        Log.w(Countly.TAG, "[ImmediateRequestMaker] While waiting for 0.5 seconds in ImmediateRequestMaker, sleep was interrupted");
-                    }
+                    L.w("[ImmediateRequestMaker] While waiting for 0.5 seconds in ImmediateRequestMaker, sleep was interrupted");
                 }
             }
 
@@ -69,9 +77,7 @@ class ImmediateRequestMaker extends AsyncTask<Object, Void, JSONObject> {
             try {
                 connection = (HttpURLConnection) cp.urlConnectionForServerRequest(requestData, customEndpoint);
             } catch (IOException e) {
-                if (Countly.sharedInstance().isLoggingEnabled()) {
-                    Log.e(Countly.TAG, "[ImmediateRequestMaker] IOException while preparing remote config update request :[" + e.toString() + "]");
-                }
+                L.e("[ImmediateRequestMaker] IOException while preparing remote config update request :[" + e.toString() + "]");
 
                 return null;
             }
@@ -81,6 +87,7 @@ class ImmediateRequestMaker extends AsyncTask<Object, Void, JSONObject> {
 
             InputStream stream;
 
+            //todo check response code
             try {
                 //assume there will be no error
                 stream = connection.getInputStream();
@@ -92,9 +99,7 @@ class ImmediateRequestMaker extends AsyncTask<Object, Void, JSONObject> {
             }
 
             if (stream == null) {
-                if (Countly.sharedInstance().isLoggingEnabled()) {
-                    Log.e(Countly.TAG, "[ImmediateRequestMaker] Encountered problem while making a immediate server request, received stream was null");
-                }
+                L.e("[ImmediateRequestMaker] Encountered problem while making a immediate server request, received stream was null");
                 return null;
             }
 
@@ -108,19 +113,17 @@ class ImmediateRequestMaker extends AsyncTask<Object, Void, JSONObject> {
                 buffer.append(line).append("\n");
             }
 
+            final String receivedBuffer = buffer.toString();
+
             if (wasSuccess) {
-                return new JSONObject(buffer.toString());
+                L.d("[ImmediateRequestMaker] Received the following response, :[" + receivedBuffer + "]");
+                return new JSONObject(receivedBuffer);
             } else {
-                if (Countly.sharedInstance().isLoggingEnabled()) {
-                    Log.e(Countly.TAG, "[ImmediateRequestMaker] Encountered problem while making a immediate server request, :[" + buffer.toString() + "]");
-                }
+                L.e("[ImmediateRequestMaker] Encountered problem while making a immediate server request, :[" + receivedBuffer + "]");
                 return null;
             }
         } catch (Exception e) {
-            if (Countly.sharedInstance().isLoggingEnabled()) {
-                Log.e(Countly.TAG, "[ImmediateRequestMaker] Received exception while making a immediate server request");
-                e.printStackTrace();
-            }
+            L.e("[ImmediateRequestMaker] Received exception while making a immediate server request", e);
         } finally {
             if (connection != null) {
                 connection.disconnect();
@@ -130,23 +133,17 @@ class ImmediateRequestMaker extends AsyncTask<Object, Void, JSONObject> {
                     reader.close();
                 }
             } catch (IOException e) {
-                if (Countly.sharedInstance().isLoggingEnabled()) {
-                    e.printStackTrace();
-                }
+                L.e("[ImmediateRequestMaker] ", e);
             }
         }
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.v(Countly.TAG, "[ImmediateRequestMaker] Finished request");
-        }
+        L.v("[ImmediateRequestMaker] Finished request");
         return null;
     }
 
     @Override
     protected void onPostExecute(JSONObject result) {
         super.onPostExecute(result);
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.v(Countly.TAG, "[ImmediateRequestMaker] onPostExecute");
-        }
+        L.v("[ImmediateRequestMaker] onPostExecute");
 
         if (callback != null) {
             callback.callback(result);

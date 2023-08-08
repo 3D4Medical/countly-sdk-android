@@ -1,210 +1,154 @@
 package ly.count.android.sdk;
 
-import android.content.Context;
-import android.util.Log;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 
-@SuppressWarnings("DefaultFileTemplate")
 public class DeviceId {
-    /**
-     * Enum used throughout Countly which controls what kind of ID Countly should use.
-     */
-    public enum Type {
-        DEVELOPER_SUPPLIED,//custom value provided by the developer
-        OPEN_UDID,//OPEN_UDID generated UDID
-        ADVERTISING_ID,//id provided by the android OS
-        TEMPORARY_ID,//temporary device ID mode
-    }
-
-    private static final String PREFERENCE_KEY_ID_ID = "ly.count.android.api.DeviceId.id";
-    private static final String PREFERENCE_KEY_ID_TYPE = "ly.count.android.api.DeviceId.type";
-
     protected final static String temporaryCountlyDeviceId = "CLYTemporaryDeviceID";
 
+    @Nullable
     private String id;
-    private Type type;
 
-    /**
-     * Initialize DeviceId with Type of OPEN_UDID or ADVERTISING_ID
-     *
-     * @param type type of ID generation strategy
-     */
-    protected DeviceId(CountlyStore store, Type type) {
-        if (type == null) {
-            throw new IllegalStateException("Please specify DeviceId.Type, that is which type of device ID generation you want to use");
-        } else if (type == Type.DEVELOPER_SUPPLIED) {
-            throw new IllegalStateException("Please use another DeviceId constructor for device IDs supplied by developer");
+    @Nullable
+    private DeviceIdType type;
+
+    ModuleLog L;
+
+    @NonNull
+    StorageProvider storageProvider;
+
+    @NonNull
+    OpenUDIDProvider openUDIDProvider;
+
+    protected DeviceId(@Nullable String providedId, @NonNull StorageProvider givenStorageProvider, @NonNull ModuleLog moduleLog, @NonNull OpenUDIDProvider openUDIDProvider) {
+        if ("".equals(providedId)) {
+            throw new IllegalStateException("Empty device ID is not a valid value, [" + providedId + "]");
         }
-        //setup the preferred device ID type
-        this.type = type;
 
-        //check if there wasn't a value set before
-        retrieveId(store);
-    }
+        storageProvider = givenStorageProvider;
+        this.openUDIDProvider = openUDIDProvider;
+        L = moduleLog;
 
-    /**
-     * Initialize DeviceId with Developer-supplied id string
-     *
-     * @param developerSuppliedId Device ID string supplied by developer
-     */
-    protected DeviceId(CountlyStore store, String developerSuppliedId) {
-        if (developerSuppliedId == null || "".equals(developerSuppliedId)) {
-            throw new IllegalStateException("Please make sure that device ID is not null or empty");
-        }
-        //setup the preferred device ID type
-        this.type = Type.DEVELOPER_SUPPLIED;
-        this.id = developerSuppliedId;
+        L.d("[DeviceId-int] initialising with values, device ID:[" + providedId + "]");
 
-        //check if there wasn't a value set before
-        retrieveId(store);
-    }
+        //check if there wasn't a value set before. Read if from storage
+        String storedId = storageProvider.getDeviceID();
+        DeviceIdType storedType = retrieveStoredType();
 
-    /**
-     * Used during setup to retrieve the previously saved value
-     *
-     * @param store
-     */
-    private void retrieveId(CountlyStore store) {
-        //check if there is some stored value
-        String storedId = store.getPreference(PREFERENCE_KEY_ID_ID);
-        if (storedId != null) {
-            //if there was a value saved previously, set it and it's type
-            this.id = storedId;
-            this.type = retrieveType(store, PREFERENCE_KEY_ID_TYPE);
-        }
-    }
+        L.d("[DeviceId-int] The following values were stored, device ID:[" + storedId + "] type:[" + storedType + "]");
 
-    /**
-     * Initialize device ID generation, that is start up required services and send requests.
-     * Device ID is expected to be available after some time.
-     * In some cases, Countly can override ID generation strategy to other one, for example when
-     * Google Play Services are not available and user chose Advertising ID strategy, it will fall
-     * back to OpenUDID
-     *
-     * @param context Context to use
-     * @param store CountlyStore to store configuration in
-     * @param raiseExceptions whether to raise exceptions in case of illegal state or not
-     */
-    protected void init(Context context, CountlyStore store, boolean raiseExceptions) {
-        Type overriddenType = retrieveOverriddenType(store);
+        if (storedId != null && storedType != null) {
+            //values are set, just use them and ignore the provided ones
+            id = storedId;
+            type = storedType;
+        } else {
+            //if either the type or value are 'null'
 
-        // Some time ago some ID generation strategy was not available and SDK fell back to
-        // some other strategy. We still have to use that strategy.
-        if (overriddenType != null && overriddenType != type) {
-            if (Countly.sharedInstance().isLoggingEnabled()) {
-                Log.i(Countly.TAG, "[DeviceId] Overridden device ID generation strategy detected: " + overriddenType + ", using it instead of " + this.type);
+            if (storedType == null && storedId != null) {
+                // if we know that only the type is 'null'
+                // that would mean that either there is no value or a old type is stored
+                // In that case fallback to OPEN_UDID
+                L.e("[DeviceId-int] init, device id type currently is 'null', falling back to OPEN_UDID");
+                setAndStoreId(DeviceIdType.OPEN_UDID, storedId);
             }
-            type = overriddenType;
-        }
 
-        switch (type) {
-            case DEVELOPER_SUPPLIED:
-                // no initialization for developer id
-                // we just store the provided value so that it's
-                setAndStoreId(store, Type.DEVELOPER_SUPPLIED, id);
-                break;
-            case OPEN_UDID:
-                if (Countly.sharedInstance().isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[DeviceId] Using OpenUDID");
-                }
-                OpenUDIDAdapter.sync(context);
-                setAndStoreId(store, Type.OPEN_UDID, OpenUDIDAdapter.OpenUDID);
-                break;
-            case ADVERTISING_ID:
-                if (AdvertisingIdAdapter.isAdvertisingIdAvailable()) {
-                    if (Countly.sharedInstance().isLoggingEnabled()) {
-                        Log.i(Countly.TAG, "[DeviceId] Using Advertising ID");
-                    }
-                    AdvertisingIdAdapter.setAdvertisingId(context, store, this);
+            if (storedId == null) {
+                // if we reach here then that means that either the value is 'null' or both value and type were 'null'
+                // In this case we will regenerate the value and set the type accordingly
+
+                if (providedId == null) {
+                    //if the provided ID is 'null' then that means that a new ID must be generated
+                    L.i("[DeviceId-int] Using OpenUDID");
+                    setAndStoreId(DeviceIdType.OPEN_UDID, openUDIDProvider.getOpenUDID());
+                } else if (providedId.equals(temporaryCountlyDeviceId)) {
+                    L.i("[DeviceId-int] Entering temp ID mode");
+
+                    setAndStoreId(DeviceIdType.TEMPORARY_ID, providedId);
                 } else {
-                    // Fall back to OpenUDID on devices without google play services set up
-                    if (Countly.sharedInstance().isLoggingEnabled()) {
-                        Log.i(Countly.TAG, "[DeviceId] Advertising ID is not available, falling back to OpenUDID");
-                    }
-                    OpenUDIDAdapter.sync(context);
-                    setAndStoreId(store, Type.OPEN_UDID, OpenUDIDAdapter.OpenUDID);
+                    //it's a non null value that is not empty string
+                    // use it as the developer provided device ID value
+
+                    L.i("[DeviceId-int] Using dev provided ID");
+                    setAndStoreId(DeviceIdType.DEVELOPER_SUPPLIED, providedId);
                 }
-                break;
+            }
         }
     }
 
-    private void storeOverriddenType(CountlyStore store, Type type) {
+    /**
+     * Retrieved stored device ID type
+     *
+     * @return The currently stored data type
+     */
+    @Nullable private DeviceIdType retrieveStoredType() {
         // Using strings is safer when it comes to extending Enum values list
-        store.setPreference(PREFERENCE_KEY_ID_TYPE, type == null ? null : type.toString());
-    }
-
-    private Type retrieveOverriddenType(CountlyStore store) {
-        return retrieveType(store, PREFERENCE_KEY_ID_TYPE);
-    }
-
-    private Type retrieveType(CountlyStore store, String preferenceName) {
-        // Using strings is safer when it comes to extending Enum values list
-        String typeString = store.getPreference(preferenceName);
+        String typeString = storageProvider.getDeviceIDType();
         if (typeString == null) {
             return null;
-        } else if (typeString.equals(Type.DEVELOPER_SUPPLIED.toString())) {
-            return Type.DEVELOPER_SUPPLIED;
-        } else if (typeString.equals(Type.OPEN_UDID.toString())) {
-            return Type.OPEN_UDID;
-        } else if (typeString.equals(Type.ADVERTISING_ID.toString())) {
-            return Type.ADVERTISING_ID;
-        } else if (typeString.equals(Type.TEMPORARY_ID.toString())) {
-            return Type.TEMPORARY_ID;
+        } else if (typeString.equals(DeviceIdType.DEVELOPER_SUPPLIED.toString())) {
+            return DeviceIdType.DEVELOPER_SUPPLIED;
+        } else if (typeString.equals(DeviceIdType.OPEN_UDID.toString())) {
+            return DeviceIdType.OPEN_UDID;
+        } else if (typeString.equals(DeviceIdType.TEMPORARY_ID.toString())) {
+            return DeviceIdType.TEMPORARY_ID;
         } else {
+            L.e("[DeviceId-int] device ID type can't be determined, [" + typeString + "]");
             return null;
         }
     }
 
-    protected String getId() {
-        if (id == null && type == Type.OPEN_UDID) {
-            id = OpenUDIDAdapter.OpenUDID;
+    protected String getCurrentId() {
+        if (id == null && type == DeviceIdType.OPEN_UDID) {
+            //using openUDID as a fallback
+            id = openUDIDProvider.getOpenUDID();
         }
         return id;
     }
 
+    /**
+     * Used only for tests
+     *
+     * @param type
+     * @param id
+     */
     @SuppressWarnings("SameParameterValue")
-    protected void setId(Type type, String id) {
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.w(Countly.TAG, "[DeviceId] Device ID is " + id + " (type " + type + ")");
-        }
+    protected void setId(DeviceIdType type, String id) {
+        L.v("[DeviceId-int] setId, Device ID is " + id + " (type " + type + ")");
         this.type = type;
         this.id = id;
     }
 
-    @SuppressWarnings("SameParameterValue")
-    protected void switchToIdType(Type type, Context context, CountlyStore store) {
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.w(Countly.TAG, "[DeviceId] Switching to device ID generation strategy " + type + " from " + this.type);
-        }
-        this.type = type;
-        storeOverriddenType(store, type);
-        init(context, store, false);
+    /**
+     * If a value is provided, it will take precedence and will not matter what the type is
+     *
+     * @param deviceId
+     */
+    protected void changeToCustomId(@NonNull String deviceId) {
+        L.v("[DeviceId-int] changeToCustomId, current Device ID is [" + id + "] new ID is[" + deviceId + "]");
+        setAndStoreId(DeviceIdType.DEVELOPER_SUPPLIED, deviceId);
     }
 
-    protected void changeToDeveloperProvidedId(CountlyStore store, String newId) {
-        setAndStoreId(store, Type.DEVELOPER_SUPPLIED, newId);
+    protected void enterTempIDMode() {
+        L.v("[DeviceId-int] enterTempIDMode");
+        setAndStoreId(DeviceIdType.DEVELOPER_SUPPLIED, ly.count.android.sdk.DeviceId.temporaryCountlyDeviceId);
     }
 
-    protected void changeToId(Context context, CountlyStore store, Type type, String deviceId) {
-        setAndStoreId(store, type, deviceId);
-        init(context, store, false);
-    }
-
-    void setAndStoreId(CountlyStore store, Type type, String deviceId) {
+    void setAndStoreId(DeviceIdType type, String deviceId) {
         this.id = deviceId;
         this.type = type;
 
-        store.setPreference(PREFERENCE_KEY_ID_ID, deviceId);
-        store.setPreference(PREFERENCE_KEY_ID_TYPE, type.toString());
+        storageProvider.setDeviceID(deviceId);
+        storageProvider.setDeviceIDType(type.toString());
     }
 
     /**
      * Returns the current type which would be returned to the developer
      *
-     * @return
+     * @return Currently used device ID type
      */
-    protected Type getType() {
-        if (temporaryIdModeEnabled()) {
-            return Type.TEMPORARY_ID;
+    protected DeviceIdType getType() {
+        if (isTemporaryIdModeEnabled()) {
+            return DeviceIdType.TEMPORARY_ID;
         }
         return type;
     }
@@ -214,26 +158,12 @@ public class DeviceId {
      *
      * @return
      */
-    protected boolean temporaryIdModeEnabled() {
-        String id = getId();
+    protected boolean isTemporaryIdModeEnabled() {
+        String id = getCurrentId();
         if (id == null) {
             return false;
         }
 
         return id.equals(temporaryCountlyDeviceId);
-    }
-
-    /**
-     * Helper method for null safe comparison of current device ID and the one supplied to Countly.init
-     *
-     * @return true if supplied device ID equal to the one registered before
-     */
-    static boolean deviceIDEqualsNullSafe(final String id, Type type, final DeviceId deviceId) {
-        if (type == null || type == Type.DEVELOPER_SUPPLIED) {
-            final String deviceIdId = deviceId == null ? null : deviceId.getId();
-            return (deviceIdId == null && id == null) || (deviceIdId != null && deviceIdId.equals(id));
-        } else {
-            return true;
-        }
     }
 }

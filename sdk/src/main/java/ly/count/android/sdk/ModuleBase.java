@@ -2,12 +2,36 @@ package ly.count.android.sdk;
 
 import android.app.Activity;
 import android.content.res.Configuration;
+import androidx.annotation.NonNull;
+import java.util.List;
 
 abstract class ModuleBase {
     final Countly _cly;
+    ModuleLog L;
+    ConsentProvider consentProvider;
+    StorageProvider storageProvider;
+    EventProvider eventProvider;
+    RequestQueueProvider requestQueueProvider;
+    DeviceIdProvider deviceIdProvider;
+    BaseInfoProvider baseInfoProvider;
+    ViewIdProvider viewIdProvider;
+    ConfigurationProvider configProvider;
 
-    ModuleBase(Countly cly) {
+    DeviceInfo deviceInfo;
+
+    ModuleBase(@NonNull Countly cly, @NonNull CountlyConfig config) {
         _cly = cly;
+        L = cly.L;
+        consentProvider = config.consentProvider;
+        storageProvider = config.storageProvider;
+        eventProvider = config.eventProvider;
+        requestQueueProvider = config.requestQueueProvider;
+        deviceIdProvider = config.deviceIdProvider;
+        baseInfoProvider = config.baseInfoProvider;
+        viewIdProvider = config.viewIdProvider;
+        configProvider = config.configProvider;
+
+        deviceInfo = config.deviceInfo;
     }
 
     void halt() {
@@ -31,7 +55,7 @@ abstract class ModuleBase {
     /**
      * Called manually by a countly call from the developer
      */
-    void onActivityStopped() {
+    void onActivityStopped(int updatedActivityCount) {
     }
 
     void callbackOnActivityCreated(Activity activity) {
@@ -55,9 +79,19 @@ abstract class ModuleBase {
     void callbackOnActivityDestroyed(Activity activity) {
     }
 
+    //notify the SDK modules that the device ID has changed
     void deviceIdChanged() {
     }
 
-    void initFinished(CountlyConfig config) {
+    //notify the SDK modules that consent was updated
+    void onConsentChanged(@NonNull final List<String> consentChangeDelta, final boolean newConsent, @NonNull final ModuleConsent.ConsentChangeSource changeSource) {
+    }
+
+    //notify the SDK modules that internal configuration was updated
+    void sdkConfigurationChanged() {
+
+    }
+
+    void initFinished(@NonNull CountlyConfig config) {
     }
 }

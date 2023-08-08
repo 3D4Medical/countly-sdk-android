@@ -1,44 +1,54 @@
 package ly.count.android.sdk;
 
 import android.util.Log;
+import androidx.annotation.NonNull;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 import ly.count.android.sdk.messaging.ModulePush;
 
-public class ModuleEvents extends ModuleBase {
+public class ModuleEvents extends ModuleBase implements EventProvider {
     static final Map<String, Event> timedEvents = new HashMap<>();
-    static final String[] reservedSegmentationKeys = new String[] { "aaaaaaaaaaaaaaaaaaaaCountly" };//just a test key that no one should realistically use
+
+    final static String ACTION_EVENT_KEY = "[CLY]_action";
 
     //interface for SDK users
     final Events eventsInterface;
 
-    ModuleEvents(Countly cly, CountlyConfig config) {
-        super(cly);
+    //used for tracking recorded custom event ID's. This is not updated when internal events are recorded
+    String previousEventId = "";
 
-        if (_cly.isLoggingEnabled()) {
-            Log.v(Countly.TAG, "[ModuleEvents] Initialising");
-        }
+    EventQueueProvider eventQueueProvider;
+    ViewIdProvider viewIdProvider;
+
+    SafeIDGenerator safeEventIDGenerator;
+
+    ModuleEvents(Countly cly, CountlyConfig config) {
+        super(cly, config);
+        L.v("[ModuleEvents] Initialising");
+
+        eventProvider = this;
+        config.eventProvider = this;
+        eventQueueProvider = config.eventQueueProvider;
+        safeEventIDGenerator = config.safeEventIDGenerator;
 
         eventsInterface = new Events();
     }
 
     void checkCachedPushData(CountlyStore cs) {
-        if (_cly.isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleEvents] Starting cache call");
-        }
+        L.d("[ModuleEvents] Starting cache call");
 
         String[] cachedData = cs.getCachedPushData();
 
         if (cachedData != null && cachedData[0] != null && cachedData[1] != null) {
             //found valid data cached, record it
-            if (_cly.isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[ModuleEvents] Found cached push event, recording it");
-            }
+            L.d("[ModuleEvents] Found cached push event, recording it");
 
             Map<String, Object> map = new HashMap<>();
+            map.put(ModulePush.PUSH_EVENT_ACTION_PLATFORM_KEY, ModulePush.PUSH_EVENT_ACTION_PLATFORM_VALUE);
             map.put(ModulePush.PUSH_EVENT_ACTION_ID_KEY, cachedData[0]);
             map.put(ModulePush.PUSH_EVENT_ACTION_INDEX_KEY, cachedData[1]);
-            recordEventInternal(ModulePush.PUSH_EVENT_ACTION, map, 1, 0, 0, null, false);
+            recordEventInternal(ModulePush.PUSH_EVENT_ACTION, map, 1, 0, 0, null, null);
         }
 
         if (cachedData != null && (cachedData[0] != null || cachedData[1] != null)) {
@@ -54,12 +64,10 @@ public class ModuleEvents extends ModuleBase {
      * @param sum
      * @param dur
      * @param instant
-     * @param processedSegmentation if segmentation has been processed and reserved keywords should not be removed
+     * @param eventIdOverride
      */
-    synchronized void recordEventInternal(final String key, final Map<String, Object> segmentation, final int count, final double sum, final double dur, UtilsTime.Instant instant, boolean processedSegmentation) {
-        if (_cly.isLoggingEnabled()) {
-            Log.v(Countly.TAG, "[ModuleEvents] calling 'recordEventInternal'");
-        }
+    public void recordEventInternal(@NonNull final String key, final Map<String, Object> segmentation, final int count, final double sum, final double dur, UtilsTime.Instant instant, final String eventIdOverride) {
+        L.v("[ModuleEvents] calling 'recordEventInternal'");
         if (key == null || key.length() == 0) {
             throw new IllegalArgumentException("Valid Countly event key is required");
         }
@@ -67,160 +75,142 @@ public class ModuleEvents extends ModuleBase {
             throw new IllegalArgumentException("Countly event count should be greater than zero");
         }
 
-        if (_cly.isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleEvents] Recording event with key: [" + key + "]");
-        }
+        L.d("[ModuleEvents] Recording event with key: [" + key + "] and provided event ID of:[" + eventIdOverride + "] and segmentation with:[" + (segmentation == null ? "null" : segmentation.size()) + "] keys");
 
         if (!_cly.isInitialized()) {
             throw new IllegalStateException("Countly.sharedInstance().init must be called before recordEvent");
         }
 
-        Map<String, Object> segmentationObject = null;
-        Map<String, Integer> segmentationInt = null;
-        Map<String, Double> segmentationDouble = null;
-        Map<String, Boolean> segmentationBoolean = null;
-
         if (segmentation != null) {
-            segmentationObject = new HashMap<>();
-            segmentationInt = new HashMap<>();
-            segmentationDouble = new HashMap<>();
-            segmentationBoolean = new HashMap<>();
-            Map<String, Object> segmentationReminder = new HashMap<>();
-
             Utils.removeUnsupportedDataTypes(segmentation);
-            if (!processedSegmentation) {
-                Utils.removeKeysFromMap(segmentation, ModuleEvents.reservedSegmentationKeys);
-            }
-            Utils.fillInSegmentation(segmentation, segmentationObject, segmentationInt, segmentationDouble, segmentationBoolean, segmentationReminder);
+        }
 
-            if (segmentationReminder.size() > 0) {
-                if (_cly.isLoggingEnabled()) {
-                    Log.w(Countly.TAG, "[ModuleEvents] Event contains events segments with unsupported types:");
+        //record the current event timestamps
+        //if a past event is recorded, instant value will not be null
+        if (instant == null) {
+            instant = UtilsTime.getCurrentInstant();
+        }
 
-                    for (String k : segmentationReminder.keySet()) {
-                        if (k != null) {
-                            Object obj = segmentationReminder.get(k);
-                            if (obj != null) {
-                                Log.w(Countly.TAG, "[ModuleEvents] Event segmentation key:[" + k + "], value type:[" + obj.getClass().getCanonicalName() + "]");
-                            }
-                        }
-                    }
-                }
-            }
+        String eventId;
 
-            for (String k : segmentationObject.keySet()) {
-                if (k == null || k.length() == 0) {
-                    if (_cly.isLoggingEnabled()) {
-                        Log.e(Countly.TAG, "[ModuleEvents] Countly event segmentation key cannot be null or empty, skipping");
-                    }
-                    continue;
-                }
-                if (segmentationObject.get(k) == null) {
-                    if (_cly.isLoggingEnabled()) {
-                        Log.e(Countly.TAG, "[ModuleEvents] Countly event segmentation value cannot be null, skipping");
-                    }
-                    continue;
-                }
-            }
+        if (eventIdOverride == null) { // if eventIdOverride not provided generate an event ID
+            eventId = safeEventIDGenerator.GenerateValue();
+        } else if (eventIdOverride.length() == 0) {
+            L.w("[ModuleEvents] provided event ID override value is empty. Will generate a new one.");
+            eventId = safeEventIDGenerator.GenerateValue();
+        } else { // if eventIdOverride is provided use it the event ID
+            eventId = eventIdOverride;
+        }
+
+        final long timestamp = instant.timestampMs;
+        final int hour = instant.hour;
+        final int dow = instant.dow;
+
+        String pvid = null; // Previous View ID
+        String cvid = null; // Current View ID
+
+        if (key.equals(ModuleViews.VIEW_EVENT_KEY)) {
+            pvid = viewIdProvider.getPreviousViewId();
+        } else {
+            cvid = viewIdProvider.getCurrentViewId();
         }
 
         switch (key) {
             case ModuleFeedback.NPS_EVENT_KEY:
             case ModuleFeedback.SURVEY_EVENT_KEY:
-                if (Countly.sharedInstance().getConsent(Countly.CountlyFeatureNames.feedback)) {
-                    _cly.eventQueue_.recordEvent(key, segmentationObject, segmentationInt, segmentationDouble, segmentationBoolean, count, sum, dur, instant);
-                    _cly.sendEventsForced();
+                if (consentProvider.getConsent(Countly.CountlyFeatureNames.feedback)) {
+                    eventQueueProvider.recordEventToEventQueue(key, segmentation, count, sum, dur, timestamp, hour, dow, eventId, pvid, cvid, null);
+                    _cly.moduleRequestQueue.sendEventsIfNeeded(true);
                 }
                 break;
-            case ModuleRatings.STAR_RATING_EVENT_KEY:
-                if (Countly.sharedInstance().getConsent(Countly.CountlyFeatureNames.starRating)) {
-                    _cly.eventQueue_.recordEvent(key, segmentationObject, segmentationInt, segmentationDouble, segmentationBoolean, count, sum, dur, instant);
-                    _cly.sendEventsForced();
+            case ModuleFeedback.RATING_EVENT_KEY: //these events can be reported from a lot of sources, therefore multiple consents could apply
+                if (consentProvider.getConsent(Countly.CountlyFeatureNames.starRating) || consentProvider.getConsent(Countly.CountlyFeatureNames.feedback)) {
+                    eventQueueProvider.recordEventToEventQueue(key, segmentation, count, sum, dur, timestamp, hour, dow, eventId, pvid, cvid, null);
+                    _cly.moduleRequestQueue.sendEventsIfNeeded(false);
                 }
                 break;
             case ModuleViews.VIEW_EVENT_KEY:
-                if (Countly.sharedInstance().getConsent(Countly.CountlyFeatureNames.views)) {
-                    _cly.eventQueue_.recordEvent(key, segmentationObject, segmentationInt, segmentationDouble, segmentationBoolean, count, sum, dur, instant);
-                    _cly.sendEventsForced();
+                if (consentProvider.getConsent(Countly.CountlyFeatureNames.views)) {
+                    eventQueueProvider.recordEventToEventQueue(key, segmentation, count, sum, dur, timestamp, hour, dow, eventId, pvid, cvid, null);
+                    _cly.moduleRequestQueue.sendEventsIfNeeded(false);
                 }
                 break;
             case ModuleViews.ORIENTATION_EVENT_KEY:
-                if (Countly.sharedInstance().getConsent(Countly.CountlyFeatureNames.users)) {
-                    _cly.eventQueue_.recordEvent(key, segmentationObject, segmentationInt, segmentationDouble, segmentationBoolean, count, sum, dur, instant);
-                    _cly.sendEventsIfNeeded();
+                if (consentProvider.getConsent(Countly.CountlyFeatureNames.users)) {
+                    eventQueueProvider.recordEventToEventQueue(key, segmentation, count, sum, dur, timestamp, hour, dow, eventId, pvid, cvid, null);
+                    _cly.moduleRequestQueue.sendEventsIfNeeded(false);
+                }
+                break;
+            case ModulePush.PUSH_EVENT_ACTION:
+                if (consentProvider.getConsent(Countly.CountlyFeatureNames.push)) {
+                    eventQueueProvider.recordEventToEventQueue(key, segmentation, count, sum, dur, timestamp, hour, dow, eventId, pvid, cvid, null);
+                    _cly.moduleRequestQueue.sendEventsIfNeeded(true);
+                }
+                break;
+            case ACTION_EVENT_KEY:
+                if (consentProvider.getConsent(Countly.CountlyFeatureNames.clicks) || consentProvider.getConsent(Countly.CountlyFeatureNames.scrolls)) {
+                    eventQueueProvider.recordEventToEventQueue(key, segmentation, count, sum, dur, timestamp, hour, dow, eventId, pvid, cvid, null);
+                    _cly.moduleRequestQueue.sendEventsIfNeeded(false);
                 }
                 break;
             default:
-                if (Countly.sharedInstance().getConsent(Countly.CountlyFeatureNames.events)) {
-                    _cly.eventQueue_.recordEvent(key, segmentationObject, segmentationInt, segmentationDouble, segmentationBoolean, count, sum, dur, instant);
-                    _cly.sendEventsIfNeeded();
+                if (consentProvider.getConsent(Countly.CountlyFeatureNames.events)) {
+                    eventQueueProvider.recordEventToEventQueue(key, segmentation, count, sum, dur, timestamp, hour, dow, eventId, pvid, cvid, previousEventId);
+                    previousEventId = eventId;
+                    _cly.moduleRequestQueue.sendEventsIfNeeded(false);
                 }
                 break;
         }
     }
 
-    synchronized boolean startEventInternal(final String key) {
+    boolean startEventInternal(final String key) {
         if (key == null || key.length() == 0) {
-            if (_cly.isLoggingEnabled()) {
-                Log.e(Countly.TAG, "[ModuleEvents] Can't start event with a null or empty key");
-            }
+            L.e("[ModuleEvents] Can't start event with a null or empty key");
             return false;
         }
         if (timedEvents.containsKey(key)) {
             return false;
         }
-        if (_cly.isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleEvents] Starting event: [" + key + "]");
-        }
-        timedEvents.put(key, new Event(key));
+        L.d("[ModuleEvents] Starting event: [" + key + "]");
+        UtilsTime.Instant instant = UtilsTime.getCurrentInstant();
+        timedEvents.put(key, new Event(key, instant.timestampMs, instant.hour, instant.dow));
         return true;
     }
 
-    synchronized boolean endEventInternal(final String key, final Map<String, Object> segmentation, final int count, final double sum) {
-        if (_cly.isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleEvents] Ending event: [" + key + "]");
-        }
+    boolean endEventInternal(final String key, final Map<String, Object> segmentation, final int count, final double sum) {
+        L.d("[ModuleEvents] Ending event: [" + key + "]");
 
         if (key == null || key.length() == 0) {
-            if (_cly.isLoggingEnabled()) {
-                Log.e(Countly.TAG, "[ModuleEvents] Can't end event with a null or empty key");
-            }
+            L.e("[ModuleEvents] Can't end event with a null or empty key");
             return false;
         }
 
         Event event = timedEvents.remove(key);
 
         if (event != null) {
-            if (!_cly.getConsent(Countly.CountlyFeatureNames.events)) {
+            if (!consentProvider.getConsent(Countly.CountlyFeatureNames.events)) {
                 return true;
             }
 
-            if (key == null || key.length() == 0) {
-                throw new IllegalArgumentException("Valid Countly event key is required");
-            }
             if (count < 1) {
                 throw new IllegalArgumentException("Countly event count should be greater than zero");
             }
-            if (_cly.isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[ModuleEvents] Ending event: [" + key + "]");
-            }
+            L.d("[ModuleEvents] Ending event: [" + key + "]");
 
             long currentTimestamp = UtilsTime.currentTimestampMs();
             double duration = (currentTimestamp - event.timestamp) / 1000.0;
             UtilsTime.Instant instant = new UtilsTime.Instant(event.timestamp, event.hour, event.dow);
 
-            recordEventInternal(key, segmentation, count, sum, duration, instant, false);
+            eventProvider.recordEventInternal(key, segmentation, count, sum, duration, instant, null);
             return true;
         } else {
             return false;
         }
     }
 
-    synchronized boolean cancelEventInternal(final String key) {
+    boolean cancelEventInternal(final String key) {
         if (key == null || key.length() == 0) {
-            if (_cly.isLoggingEnabled()) {
-                Log.e(Countly.TAG, "[ModuleEvents] Can't cancel event with a null or empty key");
-            }
+            L.e("[ModuleEvents] Can't cancel event with a null or empty key");
             return false;
         }
 
@@ -230,8 +220,8 @@ public class ModuleEvents extends ModuleBase {
     }
 
     @Override
-    void initFinished(CountlyConfig config) {
-        checkCachedPushData(_cly.connectionQueue_.getCountlyStore());
+    void initFinished(@NonNull CountlyConfig config) {
+        checkCachedPushData(_cly.countlyStore);
     }
 
     @Override
@@ -247,7 +237,7 @@ public class ModuleEvents extends ModuleBase {
          *
          * @param key event key
          * @param segmentation custom segmentation you want to set, leave null if you don't want to add anything
-         * @param timestamp unix timestamp in miliseconds of when the event occurred
+         * @param timestamp unix timestamp in milliseconds of when the event occurred
          */
         public void recordPastEvent(final String key, final Map<String, Object> segmentation, long timestamp) {
             synchronized (_cly) {
@@ -266,23 +256,21 @@ public class ModuleEvents extends ModuleBase {
          *
          * @param key event key
          * @param segmentation custom segmentation you want to set, leave null if you don't want to add anything
-         * @param count how many of these events have occured, default value is "1"
+         * @param count how many of these events have occurred, default value is "1"
          * @param sum set sum if needed, default value is "0"
          * @param dur duration of the event, default value is "0"
-         * @param timestamp unix timestamp in miliseconds of when the event occurred
+         * @param timestamp unix timestamp in milliseconds of when the event occurred
          */
         public void recordPastEvent(final String key, final Map<String, Object> segmentation, final int count, final double sum, final double dur, long timestamp) {
             synchronized (_cly) {
-                if (_cly.isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Events] Calling recordPastEvent: [" + key + "]");
-                }
+                L.i("[Events] Calling recordPastEvent: [" + key + "]");
 
                 if (timestamp == 0) {
                     throw new IllegalStateException("Provided timestamp has to be greater that zero");
                 }
 
                 UtilsTime.Instant instant = UtilsTime.Instant.get(timestamp);
-                recordEventInternal(key, segmentation, count, sum, dur, instant, false);
+                recordEventInternal(key, segmentation, count, sum, dur, instant, null);
             }
         }
 
@@ -331,10 +319,6 @@ public class ModuleEvents extends ModuleBase {
                     throw new IllegalStateException("Countly.sharedInstance().init must be called before endEvent");
                 }
 
-                if (segmentation != null) {
-                    Utils.removeKeysFromMap(segmentation, ModuleEvents.reservedSegmentationKeys);
-                }
-
                 return endEventInternal(key, segmentation, count, sum);
             }
         }
@@ -346,9 +330,7 @@ public class ModuleEvents extends ModuleBase {
          **/
         public boolean cancelEvent(final String key) {
             synchronized (_cly) {
-                if (_cly.isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Events] Calling cancelEvent: [" + key + "]");
-                }
+                L.i("[Events] Calling cancelEvent: [" + key + "]");
 
                 return cancelEventInternal(key);
             }
@@ -458,37 +440,12 @@ public class ModuleEvents extends ModuleBase {
                     throw new IllegalStateException("Countly.sharedInstance().init must be called before recordEvent");
                 }
 
-                if (_cly.isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Events] Calling recordEvent: [" + key + "]");
-                }
+                L.i("[Events] Calling recordEvent: [" + key + "]");
 
-                recordEventInternal(key, segmentation, count, sum, dur, null, false);
+                Utils.truncateSegmentationValues(segmentation, _cly.config_.maxSegmentationValues, "[Events] recordEvent,", L);
+
+                eventProvider.recordEventInternal(key, segmentation, count, sum, dur, null, null);
             }
-        }
-
-        /**
-         * Records a custom event with the specified values.
-         *
-         * @param key name of the custom event, required, must not be the empty string
-         * @param segmentation segmentation dictionary to associate with the event, can be null
-         * @param count count to associate with the event, should be more than zero
-         * @param sum sum to associate with the event
-         * @param dur duration of an event
-         * @param timestamp timestamp of an event
-         * @throws IllegalStateException if Countly SDK has not been initialized
-         * @throws IllegalArgumentException if key is null or empty, count is less than 1, or if segmentation contains null or empty keys or values
-         */
-        public synchronized void recordEvent(final String key, final Map<String, Object> segmentation, final int count, final double sum, final double dur, final long timestamp) {
-            if (!_cly.isInitialized()) {
-                throw new IllegalStateException("Countly.sharedInstance().init must be called before recordEvent");
-            }
-
-            if (_cly.isLoggingEnabled()) {
-                Log.i(Countly.TAG, "[Events] Calling recordEvent: [" + key + "]");
-            }
-
-            UtilsTime.Instant currentInstant = UtilsTime.getCurrentInstant();
-            recordEventInternal(key, segmentation, count, sum, dur, new UtilsTime.Instant(timestamp, currentInstant.hour, currentInstant.dow), false);
         }
     }
 }

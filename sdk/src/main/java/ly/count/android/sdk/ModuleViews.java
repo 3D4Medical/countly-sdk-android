@@ -3,37 +3,72 @@ package ly.count.android.sdk;
 import android.app.Activity;
 import android.content.res.Configuration;
 import android.content.res.Resources;
-import android.util.Log;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import java.util.HashMap;
 import java.util.Map;
 
-public class ModuleViews extends ModuleBase {
-    private String lastView = null;
-    private int lastViewStart = 0;
+public class ModuleViews extends ModuleBase implements ViewIdProvider {
+    private String currentViewID = null;
+    private String previousViewID = null;
+
     private boolean firstView = true;
-    final static String VIEW_EVENT_KEY = "[CLY]_view";
 
-    Class[] autoTrackingActivityExceptions = null;//excluded activities from automatic view tracking
-
-    Map<String, Object> automaticViewSegmentation = new HashMap<>();//automatic view segmentation
+    boolean autoViewTracker = false;
+    boolean automaticTrackingShouldUseShortName = false;
 
     //track orientation changes
     boolean trackOrientationChanges = false;
     int currentOrientation = -1;
     final static String ORIENTATION_EVENT_KEY = "[CLY]_orientation";
 
+    final static String VIEW_EVENT_KEY = "[CLY]_view";
+
+    Class[] autoTrackingActivityExceptions = null;//excluded activities from automatic view tracking
+
+    Map<String, Object> automaticViewSegmentation = new HashMap<>();//automatic view segmentation
+
+    Map<String, ViewData> viewDataMap = new HashMap<>(); // map viewIDs to its viewData
+
+    SafeIDGenerator safeViewIDGenerator;
+
+    public @NonNull String getCurrentViewId() {
+        return currentViewID == null ? "" : currentViewID;
+    }
+
+    public @NonNull String getPreviousViewId() {
+        return previousViewID == null ? "" : previousViewID;
+    }
+
+    static class ViewData {
+        String viewID;
+        long viewStartTime;
+        String viewName;
+    }
+
     //interface for SDK users
     final Views viewsInterface;
 
+    /**
+     * Checks the Countly config Object. Turns on/off the flags for view tracking accordingly.
+     * And initiates the Views interface for the developer to interact with the SDK/ModuleViews.
+     */
     ModuleViews(Countly cly, CountlyConfig config) {
-        super(cly);
+        super(cly, config);
+        L.v("[ModuleViews] Initializing");
 
-        if (_cly.isLoggingEnabled()) {
-            Log.v(Countly.TAG, "[ModuleViews] Initialising");
+        if (config.enableViewTracking) {
+            L.d("[ModuleViews] Enabling automatic view tracking");
+            autoViewTracker = config.enableViewTracking;
         }
 
-        _cly.setViewTracking(config.enableViewTracking);
-        _cly.setAutoTrackingUseShortName(config.autoTrackingUseShortName);
+        if (config.autoTrackingUseShortName) {
+            L.d("[ModuleViews] Enabling automatic view tracking short names");
+            automaticTrackingShouldUseShortName = config.autoTrackingUseShortName;
+        }
+
+        config.viewIdProvider = this;
+        safeViewIDGenerator = config.safeViewIDGenerator;
 
         setAutomaticViewSegmentationInternal(config.automaticViewSegmentation);
         autoTrackingActivityExceptions = config.autoTrackingExceptions;
@@ -42,61 +77,66 @@ public class ModuleViews extends ModuleBase {
         viewsInterface = new Views();
     }
 
+    /**
+     * Checks the provided Segmentation by the user. Sanitizes it
+     * and transfers the data into an internal Segmentation Object.
+     */
     void setAutomaticViewSegmentationInternal(Map<String, Object> segmentation) {
-        if (_cly.isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleViews] Calling setAutomaticViewSegmentationInternal");
-        }
+        L.d("[ModuleViews] Calling setAutomaticViewSegmentationInternal");
 
         automaticViewSegmentation.clear();
 
         if (segmentation != null) {
             if (Utils.removeUnsupportedDataTypes(segmentation)) {
-                //found a unsupported type, print warning
-
-                if (_cly.isLoggingEnabled()) {
-                    Log.w(Countly.TAG, "[ModuleViews] You have provided a unsupported type for automatic View Segmentation");
-                }
+                //found an unsupported type, print warning
+                L.w("[ModuleViews] You have provided an unsupported data type in your View Segmentation. Removing the unsupported values.");
             }
-
-            Utils.removeKeysFromMap(segmentation, ModuleEvents.reservedSegmentationKeys);
 
             automaticViewSegmentation.putAll(segmentation);
         }
     }
 
     /**
-     * Reports duration of last view
+     * Records last view with duration (ignores first view)
      */
     void reportViewDuration() {
-        if (_cly.isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleViews] View [" + lastView + "] is getting closed, reporting duration: [" + (UtilsTime.currentTimestampSeconds() - lastViewStart) + "], current timestamp: [" + UtilsTime.currentTimestampSeconds() + "], last views start: [" + lastViewStart + "]");
-        }
-
-        if (lastView != null && lastViewStart <= 0) {
-            if (_cly.isLoggingEnabled()) {
-                Log.e(Countly.TAG, "[ModuleViews] Last view start value is not normal: [" + lastViewStart + "]");
-            }
-        }
-
-        if (!_cly.getConsent(Countly.CountlyFeatureNames.views)) {
+        if (currentViewID == null || !viewDataMap.containsKey(currentViewID)) {
+            L.w("[ModuleViews] reportViewDuration, view id is null or not inside of viewDataMap");
             return;
         }
 
-        //only record view if the view name is not null and if it has a reasonable duration
-        //if the lastViewStart is equal to 0, the duration would be set to the current timestamp
-        //and therefore will be ignored
-        if (lastView != null && lastViewStart > 0) {
-            HashMap<String, Object> segments = new HashMap<>();
+        ViewData vd = viewDataMap.get(currentViewID);
+        if (vd == null) {
+            L.w("[ModuleViews] reportViewDuration, view id:[" + currentViewID + "] has a null value");
+            return;
+        }
 
-            segments.put("name", lastView);
-            segments.put("dur", String.valueOf(UtilsTime.currentTimestampSeconds() - lastViewStart));
-            segments.put("segment", "Android");
-            _cly.moduleEvents.recordEventInternal(VIEW_EVENT_KEY, segments, 1, 0, 0, null, true);
-            lastView = null;
-            lastViewStart = 0;
+        L.d("[ModuleViews] View [" + vd.viewName + "], id:[" + vd.viewID + "] is getting closed, reporting duration: [" + (UtilsTime.currentTimestampSeconds() - vd.viewStartTime) + "] ms, current timestamp: [" + UtilsTime.currentTimestampSeconds() + "]");
+
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.views)) {
+            return;
+        }
+
+        //we sanity check the time component and print error in case of problem
+        if (vd.viewStartTime <= 0) {
+            L.e("[ModuleViews] Last view start value is not normal: [" + vd.viewStartTime + "]");
+        }
+
+        //only record view if the view name is not null and if it has a reasonable duration
+        //if the PreviousViewStart is equal to 0, the duration would be set to the current timestamp
+        //and therefore will be ignored
+        if (vd.viewName != null && vd.viewStartTime > 0) {
+            Map<String, Object> segments = CreateViewEventSegmentation(vd, false, false, true, null);
+            eventProvider.recordEventInternal(VIEW_EVENT_KEY, segments, 1, 0, 0, null, vd.viewID);
+            viewDataMap.remove(vd.viewID);
         }
     }
 
+    /**
+     * Checks if the current Activity is in the Activity Exception list
+     *
+     * @return boolean - true if in the list, false else
+     */
     boolean isActivityInExceptionList(Activity act) {
         if (autoTrackingActivityExceptions == null) {
             return false;
@@ -112,9 +152,38 @@ public class ModuleViews extends ModuleBase {
     }
 
     /**
+     * This should be called in case a new session starts so that we could identify the new "first view"
+     */
+    public void resetFirstView() {
+        firstView = true;
+    }
+
+    Map<String, Object> CreateViewEventSegmentation(@NonNull ViewData vd, boolean firstView, boolean visit, boolean duration, Map<String, Object> customViewSegmentation) {
+        Map<String, Object> viewSegmentation = new HashMap<>();
+        if (customViewSegmentation != null) {
+            viewSegmentation.putAll(customViewSegmentation);
+        }
+
+        viewSegmentation.put("name", vd.viewName);
+        if (visit) {
+            viewSegmentation.put("visit", "1");
+        }
+        if (duration) {
+            viewSegmentation.put("dur", String.valueOf(UtilsTime.currentTimestampSeconds() - vd.viewStartTime));
+        }
+        if (firstView) {
+            viewSegmentation.put("start", "1");
+        }
+        viewSegmentation.put("segment", "Android");
+
+        return viewSegmentation;
+    }
+
+    /**
      * Record a view manually, without automatic tracking
-     * or track view that is not automatically tracked
-     * like fragment, Message box or transparent Activity
+     * or tracks a view that is not automatically tracked
+     * like a fragment, Message box or a transparent Activity
+     * with segmentation if provided. (This is the internal function)
      *
      * @param viewName String - name of the view
      * @param customViewSegmentation Map<String, Object> - segmentation that will be added to the view, set 'null' if none should be added
@@ -122,54 +191,58 @@ public class ModuleViews extends ModuleBase {
      */
     synchronized Countly recordViewInternal(String viewName, Map<String, Object> customViewSegmentation) {
         if (!_cly.isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before recordView");
-        }
-
-        if (viewName == null || viewName.isEmpty()) {
-            if (_cly.isLoggingEnabled()) {
-                Log.e(Countly.TAG, "[ModuleViews] Trying to record view with null or empty view name, ignoring request");
-            }
+            L.e("Countly.sharedInstance().init must be called before recordView");
             return _cly;
         }
 
-        if (_cly.isLoggingEnabled()) {
+        if (viewName == null || viewName.isEmpty()) {
+            L.e("[ModuleViews] Trying to record view with null or empty view name, ignoring request");
+            return _cly;
+        }
+
+        // if segmentation is null this just returns so no null check necessary
+        Utils.truncateSegmentationValues(customViewSegmentation, _cly.config_.maxSegmentationValues, "[ModuleViews] recordViewInternal", L);
+
+        if (L.logEnabled()) {
             int segmCount = 0;
             if (customViewSegmentation != null) {
                 segmCount = customViewSegmentation.size();
             }
-            Log.d(Countly.TAG, "[ModuleViews] Recording view with name: [" + viewName + "], previous view:[" + lastView + "] custom view segment count:[" + segmCount + "]");
+            L.d("[ModuleViews] Recording view with name: [" + viewName + "], previous view ID:[" + currentViewID + "] custom view segment count:[" + segmCount + "], first:[" + firstView + "]");
         }
 
-        reportViewDuration();
-        lastView = viewName;
-        lastViewStart = UtilsTime.currentTimestampSeconds();
-
-        Map<String, Object> viewSegmentation = new HashMap<>();
-        if (customViewSegmentation != null) {
-            Utils.removeUnsupportedDataTypes(customViewSegmentation);
-            Utils.removeKeysFromMap(customViewSegmentation, ModuleEvents.reservedSegmentationKeys);
-            viewSegmentation.putAll(customViewSegmentation);
+        if (viewDataMap.size() > 0) {
+            //there is only a point in calling this if there are any open views
+            reportViewDuration();
+        } else {
+            L.i("[ModuleViews] Skipping to call 'reportViewDuration' due to having no open views");
         }
 
-        viewSegmentation.put("name", viewName);
-        viewSegmentation.put("visit", "1");
-        viewSegmentation.put("segment", "Android");
+        ViewData currentViewData = new ViewData();
+        currentViewData.viewID = safeViewIDGenerator.GenerateValue();
+        currentViewData.viewName = viewName;
+        currentViewData.viewStartTime = UtilsTime.currentTimestampSeconds();
+
+        viewDataMap.put(currentViewData.viewID, currentViewData);
+        previousViewID = currentViewID;
+        currentViewID = currentViewData.viewID;
+
+        Map<String, Object> viewSegmentation = CreateViewEventSegmentation(currentViewData, firstView, true, false, customViewSegmentation);
+
         if (firstView) {
+            L.d("[ModuleViews] Recording view as the first one in the session. [" + viewName + "]");
             firstView = false;
-            viewSegmentation.put("start", "1");
         }
 
-        _cly.moduleEvents.recordEventInternal(VIEW_EVENT_KEY, viewSegmentation, 1, 0, 0, null, true);
+        eventProvider.recordEventInternal(VIEW_EVENT_KEY, viewSegmentation, 1, 0, 0, null, currentViewData.viewID);
 
         return _cly;
     }
 
     void updateOrientation(int newOrientation) {
-        if (_cly.isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleViews] Calling [updateOrientation], new orientation:[" + newOrientation + "]");
-        }
+        L.d("[ModuleViews] Calling [updateOrientation], new orientation:[" + newOrientation + "]");
 
-        if (!_cly.getConsent(Countly.CountlyFeatureNames.events)) {
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.users)) {
             //we don't have consent, just leave
             return;
         }
@@ -185,7 +258,7 @@ public class ModuleViews extends ModuleBase {
                 segm.put("mode", "landscape");
             }
 
-            _cly.recordEvent(ORIENTATION_EVENT_KEY, segm, 1);
+            eventProvider.recordEventInternal(ORIENTATION_EVENT_KEY, segm, 1, 0, 0, null, null);
         }
     }
 
@@ -200,31 +273,34 @@ public class ModuleViews extends ModuleBase {
     }
 
     @Override
-    void onActivityStopped() {
-        //report current view duration
-        reportViewDuration();
+    void onActivityStopped(int updatedActivityCount) {
+        if (autoViewTracker) {
+            //main purpose of this is handling transitions when the app is getting closed/minimised
+            //for cases when going from one view to another we would report the duration there
+            if (updatedActivityCount <= 0) {
+                reportViewDuration();
+            }
+        }
     }
 
     @Override
     void onActivityStarted(Activity activity) {
         //automatic view tracking
-        if (_cly.autoViewTracker) {
+        if (autoViewTracker) {
             if (!isActivityInExceptionList(activity)) {
                 String usedActivityName = "NULL ACTIVITY";
 
                 if (activity != null) {
-                    if (_cly.automaticTrackingShouldUseShortName) {
+                    if (automaticTrackingShouldUseShortName) {
                         usedActivityName = activity.getClass().getSimpleName();
                     } else {
                         usedActivityName = activity.getClass().getName();
                     }
                 }
 
-                _cly.recordView(usedActivityName, automaticViewSegmentation);
+                recordViewInternal(usedActivityName, automaticViewSegmentation);
             } else {
-                if (_cly.isLoggingEnabled()) {
-                    Log.d(Countly.TAG, "[ModuleViews] [onStart] Ignoring activity because it's in the exception list");
-                }
+                L.d("[ModuleViews] [onStart] Ignoring activity because it's in the exception list");
             }
         }
 
@@ -287,46 +363,39 @@ public class ModuleViews extends ModuleBase {
          */
         public boolean isAutomaticViewTrackingEnabled() {
             synchronized (_cly) {
-                if (_cly.isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Views] Calling isAutomaticViewTrackingEnabled");
-                }
+                L.i("[Views] Calling isAutomaticViewTrackingEnabled");
 
-                return _cly.autoViewTracker;
+                return autoViewTracker;
             }
         }
 
         /**
          * Record a view manually, without automatic tracking
-         * or track view that is not automatically tracked
-         * like fragment, Message box or transparent Activity
+         * or tracks a view that is not automatically tracked
+         * like a fragment, Message box or a transparent Activity
          *
          * @param viewName String - name of the view
          * @return Returns link to Countly for call chaining
          */
-        public Countly recordView(String viewName) {
+        public Countly recordView(@Nullable String viewName) {
             synchronized (_cly) {
+                // call the general function that has two parameters
                 return recordView(viewName, null);
             }
         }
 
         /**
          * Record a view manually, without automatic tracking
-         * or track view that is not automatically tracked
-         * like fragment, Message box or transparent Activity
+         * or tracks a view that is not automatically tracked
+         * like a fragment, Message box or a transparent Activity
+         * with segmentation. (This is the main function that is used)
          *
          * @param viewName String - name of the view
          * @param viewSegmentation Map<String, Object> - segmentation that will be added to the view, set 'null' if none should be added
-         * @return Returns link to Countly for call chaining
          */
-        public Countly recordView(String viewName, Map<String, Object> viewSegmentation) {
+        public Countly recordView(@Nullable String viewName, @Nullable Map<String, Object> viewSegmentation) {
             synchronized (_cly) {
-                if (!_cly.isInitialized()) {
-                    throw new IllegalStateException("Countly.sharedInstance().init must be called before recordView");
-                }
-
-                if (_cly.isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Views] Calling recordView [" + viewName + "]");
-                }
+                L.i("[Views] Calling recordView [" + viewName + "]");
 
                 return recordViewInternal(viewName, viewSegmentation);
             }

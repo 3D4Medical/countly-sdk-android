@@ -102,7 +102,7 @@ public class DemoFirebaseMessagingService extends FirebaseMessagingService {
         }
 
         Intent intent = null;
-        if (message.has("another")) {
+        if (message.message().contains("another")) {
             intent = new Intent(getApplicationContext(), ActivityExampleOthers.class);
         }
         Boolean result = CountlyPush.displayMessage(getApplicationContext(), message, R.drawable.ic_message, intent);
@@ -113,7 +113,6 @@ public class DemoFirebaseMessagingService extends FirebaseMessagingService {
         } else {
             Log.i(TAG, "Message wasn't handled by Countly SDK because API level is too low for Notification support or because currentActivity is null (not enough lifecycle method calls)");
         }
-
     }
 
     @Override

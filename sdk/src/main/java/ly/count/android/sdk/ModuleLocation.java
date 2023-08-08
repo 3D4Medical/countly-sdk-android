@@ -1,6 +1,8 @@
 package ly.count.android.sdk;
 
-import android.util.Log;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import java.util.List;
 
 public class ModuleLocation extends ModuleBase {
 
@@ -12,28 +14,11 @@ public class ModuleLocation extends ModuleBase {
 
     Location locationInterface = null;
 
-    boolean sendLocationPostInit;
-    boolean postInitReached = false;
-
     ModuleLocation(Countly cly, CountlyConfig config) {
-        super(cly);
+        super(cly, config);
+        L.v("[ModuleLocation] Initialising");
 
-        if (_cly.isLoggingEnabled()) {
-            Log.v(Countly.TAG, "[ModuleLocation] Initialising");
-        }
-
-        //do location related things
-        if (config.disableLocation) {
-            locationDisabled = true;
-            disableLocationInternal();
-        } else {
-            //if we are not disabling location, check for other set values
-            if (config.locationIpAddress != null || config.locationLocation != null || config.locationCity != null || config.locationCountyCode != null) {
-                setLocationInternal(config.locationCountyCode, config.locationCity, config.locationLocation, config.locationIpAddress);
-            }
-        }
-
-        locationInterface = new ModuleLocation.Location();
+        locationInterface = new Location();
     }
 
     void resetLocationValues() {
@@ -43,54 +28,41 @@ public class ModuleLocation extends ModuleBase {
         locationIpAddress = null;
     }
 
-    boolean anyValidLocation() {
-        if (_cly.isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleLocation] Calling 'anyValidLocation'");
-        }
+    void sendCurrentLocationIfValid() {
+        L.d("[ModuleLocation] Calling 'sendCurrentLocationIfValid'");
 
         if (locationDisabled) {
-            return false;
+            return;
         }
 
         if (locationCountryCode != null || locationCity != null || locationIpAddress != null || locationGpsCoordinates != null) {
-            return true;
+            requestQueueProvider.sendLocation(locationDisabled, locationCountryCode, locationCity, locationGpsCoordinates, locationIpAddress);
         }
-
-        return false;
-    }
-
-    void sendCurrentLocation() {
-        if (_cly.isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleLocation] Calling 'sendCurrentLocation'");
-        }
-        _cly.connectionQueue_.sendLocation(locationDisabled, locationCountryCode, locationCity, locationGpsCoordinates, locationIpAddress);
     }
 
     void disableLocationInternal() {
-        if (_cly.isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleLocation] Calling 'disableLocationInternal'");
-        }
+        L.d("[ModuleLocation] Calling 'disableLocationInternal'");
 
-        if (!_cly.getConsent(Countly.CountlyFeatureNames.location)) {
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.location)) {
             //can't send disable location request if no consent given
             return;
         }
 
-        resetLocationValues();
         locationDisabled = true;
-        _cly.connectionQueue_.sendLocation(true, null, null, null, null);
+        performLocationErasure();
     }
 
-    void setLocationInternal(String country_code, String city, String gpsCoordinates, String ipAddress) {
-        if (_cly.isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleLocation] Calling 'setLocationInternal'");
-        }
+    void performLocationErasure() {
+        resetLocationValues();
+        requestQueueProvider.sendLocation(true, null, null, null, null);
+    }
 
-        if (_cly.isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleLocation] Setting location parameters, cc[" + country_code + "] cy[" + city + "] gps[" + gpsCoordinates + "] ip[" + ipAddress + "]");
-        }
+    void setLocationInternal(@Nullable String country_code, @Nullable String city, @Nullable String gpsCoordinates, @Nullable String ipAddress) {
+        L.d("[ModuleLocation] Calling 'setLocationInternal'");
 
-        if (!_cly.getConsent(Countly.CountlyFeatureNames.location)) {
+        L.d("[ModuleLocation] Setting location parameters, cc[" + country_code + "] cy[" + city + "] gps[" + gpsCoordinates + "] ip[" + ipAddress + "]");
+
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.location)) {
             return;
         }
 
@@ -100,40 +72,49 @@ public class ModuleLocation extends ModuleBase {
         locationIpAddress = ipAddress;
 
         if ((country_code == null && city != null) || (city == null && country_code != null)) {
-            if (_cly.isLoggingEnabled()) {
-                Log.w(Countly.TAG, "[ModuleLocation] In \"setLocation\" both city and country code need to be set at the same time to be sent");
-            }
+            L.w("[ModuleLocation] In \"setLocation\" both city and country code need to be set at the same time to be sent");
         }
 
         if (country_code != null || city != null || gpsCoordinates != null || ipAddress != null) {
             locationDisabled = false;
         }
 
-        if (_cly.isBeginSessionSent || !Countly.sharedInstance().getConsent(Countly.CountlyFeatureNames.sessions)) {
+        if (_cly.isBeginSessionSent || !consentProvider.getConsent(Countly.CountlyFeatureNames.sessions)) {
             //send as a separate request if either begin session was already send and we missed our first opportunity
             //or if consent for sessions is not given and our only option to send this is as a separate request
-            if(postInitReached) {
-                _cly.connectionQueue_.sendLocation(locationDisabled, locationCountryCode, locationCity, locationGpsCoordinates, locationIpAddress);
-            } else {
-                //if we are still in init, send it at the end so that the SDK finished initialisation
-                sendLocationPostInit = true;
-            }
+            requestQueueProvider.sendLocation(locationDisabled, locationCountryCode, locationCity, locationGpsCoordinates, locationIpAddress);
         } else {
             //will be sent a part of begin session
         }
-
-        return;
     }
 
     @Override
-    void initFinished(CountlyConfig config) {
-        postInitReached = true;
-
-        if(sendLocationPostInit) {
-            if (_cly.isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[ModuleLocation] Sending location post init");
+    void initFinished(@NonNull CountlyConfig config) {
+        //check first if consent is even given
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.location)) {
+            //if no consent is given, perform location erasure
+            performLocationErasure();
+        } else {
+            //if consent is given, check if location isn't disabled
+            if (config.disableLocation) {
+                //disable location if needed
+                disableLocationInternal();
+            } else {
+                //if we are not disabling location, check for other set values
+                if (config.locationIpAddress != null || config.locationLocation != null || config.locationCity != null || config.locationCountyCode != null) {
+                    setLocationInternal(config.locationCountyCode, config.locationCity, config.locationLocation, config.locationIpAddress);
+                }
             }
-            _cly.connectionQueue_.sendLocation(locationDisabled, locationCountryCode, locationCity, locationGpsCoordinates, locationIpAddress);
+        }
+    }
+
+    @Override
+    void onConsentChanged(@NonNull final List<String> consentChangeDelta, final boolean newConsent, @NonNull final ModuleConsent.ConsentChangeSource changeSource) {
+        if (consentChangeDelta.contains(Countly.CountlyFeatureNames.location)) {
+            if (!newConsent) {
+                //if consent is about to be removed
+                performLocationErasure();
+            }
         }
     }
 
@@ -148,9 +129,7 @@ public class ModuleLocation extends ModuleBase {
          */
         public void disableLocation() {
             synchronized (_cly) {
-                if (_cly.isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Location] Calling 'disableLocation'");
-                }
+                L.i("[Location] Calling 'disableLocation'");
 
                 disableLocationInternal();
             }
@@ -165,13 +144,10 @@ public class ModuleLocation extends ModuleBase {
          * @param city Name of the user's city
          * @param gpsCoordinates comma separate lat and lng values. For example, "56.42345,123.45325"
          * @param ipAddress ipAddress like "192.168.88.33"
-         * @return Returns link to Countly for call chaining
          */
-        public void setLocation(String countryCode, String city, String gpsCoordinates, String ipAddress) {
+        public void setLocation(@Nullable String countryCode, @Nullable String city, @Nullable String gpsCoordinates, @Nullable String ipAddress) {
             synchronized (_cly) {
-                if (_cly.isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Location] Calling 'setLocation'");
-                }
+                L.i("[Location] Calling 'setLocation'");
 
                 setLocationInternal(countryCode, city, gpsCoordinates, ipAddress);
             }

@@ -1,43 +1,55 @@
 package ly.count.android.sdk;
 
-import android.util.Log;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import java.util.List;
+import java.util.Map;
 
 public class ModuleSessions extends ModuleBase {
-
     boolean manualSessionControlEnabled = false;
     long prevSessionDurationStartTime_ = 0;
 
     final Sessions sessionInterface;
 
-    ModuleSessions(Countly cly, CountlyConfig config) {
-        super(cly);
+    @Nullable
+    Map<String, String> metricOverride = null;
 
-        if (_cly.isLoggingEnabled()) {
-            Log.v(Countly.TAG, "[ModuleSessions] Initialising");
-        }
+    ModuleSessions(Countly cly, CountlyConfig config) {
+        super(cly, config);
+        L.v("[ModuleSessions] Initialising");
+
+        metricOverride = config.metricOverride;
 
         manualSessionControlEnabled = config.manualSessionControlEnabled;
-        _cly.disableUpdateSessionRequests_ = config.disableUpdateSessionRequests;
+        if (manualSessionControlEnabled) {
+            L.d("[ModuleSessions] Enabling manual session control");
+        }
+
+        if (config.disableUpdateSessionRequests) {
+            L.d("[ModuleSessions] Disabling periodic session time updates");
+            _cly.disableUpdateSessionRequests_ = config.disableUpdateSessionRequests;
+        }
 
         sessionInterface = new Sessions();
     }
 
     void beginSessionInternal() {
-        if (_cly.isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleSessions] 'beginSessionInternal'");
-        }
+        L.d("[ModuleSessions] 'beginSessionInternal'");
+
+        _cly.moduleViews.resetFirstView();//todo these scenarios need to be tested and validated
+
+        //prepare metrics
+        String preparedMetrics = deviceInfo.getMetrics(_cly.context_, deviceInfo, metricOverride);
 
         prevSessionDurationStartTime_ = System.nanoTime();
-        _cly.connectionQueue_.beginSession(_cly.moduleLocation.locationDisabled, _cly.moduleLocation.locationCountryCode, _cly.moduleLocation.locationCity, _cly.moduleLocation.locationGpsCoordinates, _cly.moduleLocation.locationIpAddress);
+        requestQueueProvider.beginSession(_cly.moduleLocation.locationDisabled, _cly.moduleLocation.locationCountryCode, _cly.moduleLocation.locationCity, _cly.moduleLocation.locationGpsCoordinates, _cly.moduleLocation.locationIpAddress, preparedMetrics);
     }
 
     void updateSessionInternal() {
-        if (_cly.isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleSessions] 'updateSessionInternal'");
-        }
+        L.d("[ModuleSessions] 'updateSessionInternal'");
 
         if (!_cly.disableUpdateSessionRequests_) {
-            _cly.connectionQueue_.updateSession(roundedSecondsSinceLastSessionDurationUpdate());
+            requestQueueProvider.updateSession(roundedSecondsSinceLastSessionDurationUpdate());
         }
     }
 
@@ -45,14 +57,11 @@ public class ModuleSessions extends ModuleBase {
      * @param deviceIdOverride used when switching deviceID to a different one and ending the previous session
      */
     void endSessionInternal(String deviceIdOverride) {
-        if (_cly.isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleSessions] 'endSessionInternal'");
-        }
+        L.d("[ModuleSessions] 'endSessionInternal'");
+        _cly.moduleRequestQueue.sendEventsIfNeeded(true);
 
-        _cly.connectionQueue_.endSession(roundedSecondsSinceLastSessionDurationUpdate(), deviceIdOverride);
+        requestQueueProvider.endSession(roundedSecondsSinceLastSessionDurationUpdate(), deviceIdOverride);
         prevSessionDurationStartTime_ = 0;
-
-        _cly.sendEventsIfExist();
     }
 
     /**
@@ -66,6 +75,25 @@ public class ModuleSessions extends ModuleBase {
     }
 
     @Override
+    void onConsentChanged(@NonNull final List<String> consentChangeDelta, final boolean newConsent, @NonNull final ModuleConsent.ConsentChangeSource changeSource) {
+        if (consentChangeDelta.contains(Countly.CountlyFeatureNames.sessions)) {
+            if (newConsent) {
+                //if consent was just given and manual sessions sessions are not enabled, start a session
+                if (!manualSessionControlEnabled) {
+                    beginSessionInternal();
+                }
+            } else {
+                if (!_cly.isBeginSessionSent) {
+                    //if session consent was removed and first begins session was not sent
+                    //that means that we might not have sent the initially given location information
+
+                    _cly.moduleLocation.sendCurrentLocationIfValid();
+                }
+            }
+        }
+    }
+
+    @Override
     void halt() {
         prevSessionDurationStartTime_ = 0;
     }
@@ -73,19 +101,11 @@ public class ModuleSessions extends ModuleBase {
     public class Sessions {
         public void beginSession() {
             synchronized (_cly) {
-                if (!_cly.isInitialized()) {
-                    throw new IllegalStateException("Countly.sharedInstance().init must be called before beginSession");
-                }
-
-                if (_cly.isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Sessions] Calling 'beginSession', manual session control enabled:[" + manualSessionControlEnabled + "]");
-                }
+                L.i("[Sessions] Calling 'beginSession', manual session control enabled:[" + manualSessionControlEnabled + "]");
 
                 if (!manualSessionControlEnabled) {
-                    if (_cly.isLoggingEnabled()) {
-                        Log.w(Countly.TAG, "[Sessions] 'beginSession' will be ignored since manual session control is not enabled");
-                        return;
-                    }
+                    L.w("[Sessions] 'beginSession' will be ignored since manual session control is not enabled");
+                    return;
                 }
 
                 beginSessionInternal();
@@ -94,23 +114,11 @@ public class ModuleSessions extends ModuleBase {
 
         public void updateSession() {
             synchronized (_cly) {
-                if (!_cly.isInitialized()) {
-                    throw new IllegalStateException("Countly.sharedInstance().init must be called before updateSession");
-                }
-
-                if (_cly.isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Sessions] Calling 'updateSession', manual session control enabled:[" + manualSessionControlEnabled + "]");
-                }
+                L.i("[Sessions] Calling 'updateSession', manual session control enabled:[" + manualSessionControlEnabled + "]");
 
                 if (!manualSessionControlEnabled) {
-                    if (_cly.isLoggingEnabled()) {
-                        Log.w(Countly.TAG, "[Sessions] 'updateSession' will be ignored since manual session control is not enabled");
-                        return;
-                    }
-                }
-
-                if (_cly.isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Sessions] Calling 'updateSession'");
+                    L.w("[Sessions] 'updateSession' will be ignored since manual session control is not enabled");
+                    return;
                 }
 
                 updateSessionInternal();
@@ -119,19 +127,11 @@ public class ModuleSessions extends ModuleBase {
 
         public void endSession() {
             synchronized (_cly) {
-                if (!_cly.isInitialized()) {
-                    throw new IllegalStateException("Countly.sharedInstance().init must be called before endSession");
-                }
-
-                if (_cly.isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Sessions] Calling 'endSession', manual session control enabled:[" + manualSessionControlEnabled + "]");
-                }
+                L.i("[Sessions] Calling 'endSession', manual session control enabled:[" + manualSessionControlEnabled + "]");
 
                 if (!manualSessionControlEnabled) {
-                    if (_cly.isLoggingEnabled()) {
-                        Log.w(Countly.TAG, "[Sessions] 'endSession' will be ignored since manual session control is not enabled");
-                        return;
-                    }
+                    L.w("[Sessions] 'endSession' will be ignored since manual session control is not enabled");
+                    return;
                 }
 
                 endSessionInternal(null);

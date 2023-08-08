@@ -5,11 +5,18 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import org.json.JSONException;
+import org.json.JSONObject;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyZeroInteractions;
 
 @RunWith(AndroidJUnit4.class)
 public class UtilsTests {
@@ -41,6 +48,9 @@ public class UtilsTests {
         Assert.assertTrue(Utils.isNotEmpty("1123āšē"));
     }
 
+    /**
+     * A simple verification that 'join' is performing as expected
+     */
     @Test
     public void testJoin() {
         List<String> a = new ArrayList<>();
@@ -52,53 +62,28 @@ public class UtilsTests {
         Assert.assertEquals(res, "a-b-cd");
     }
 
+    /**
+     * A simple verification that 'joinCountlyStore' is performing as expected
+     */
+    @Test
+    public void joinCountlyStore() {
+        List<String> a = new ArrayList<>();
+        a.add("a");
+        a.add("11b");
+        a.add("cd22");
+        String res = Utils.joinCountlyStore(a, ";");
+        Assert.assertEquals(res, "a;11b;cd22");
+    }
+
     @Test
     public void testAPI() {
+        //The version the SDK is targeting should be above these values
         Assert.assertTrue(Utils.API(28));
         Assert.assertTrue(Utils.API(27));
         Assert.assertTrue(Utils.API(15));
 
-        Assert.assertFalse(Utils.API(32));
-    }
-
-    @Test
-    public void removeKeysFromMapNullBoth() {
-        Map<String, Object> res = Utils.removeKeysFromMap(null, null);
-        Assert.assertNull(res);
-    }
-
-    @Test
-    public void removeKeysFromMapNullKeys() {
-        Map<String, Object> res = Utils.removeKeysFromMap(null, new String[] { "1", "2" });
-        Assert.assertNull(res);
-    }
-
-    @Test
-    public void removeKeysFromMapNullData() {
-        Map<String, Object> map = new HashMap<>();
-        map.put("1", "ff");
-        map.put("2", "ee");
-        map.put("3", "kk");
-        map.put("4", "fer");
-
-        Map<String, Object> res = Utils.removeKeysFromMap(map, null);
-        Assert.assertEquals(map, res);
-    }
-
-    @Test
-    public void removeKeysFromMap() {
-        Map<String, Object> map = new HashMap<>();
-        map.put("1", "ff");
-        map.put("2", "ee");
-        map.put("3", "kk");
-        map.put("4", "fer");
-
-        String[] keys = new String[] { "1", "3" };
-
-        Map<String, Object> res = Utils.removeKeysFromMap(map, keys);
-        Assert.assertEquals(2, res.size());
-        Assert.assertTrue(res.containsKey("2"));
-        Assert.assertTrue(res.containsKey("4"));
+        //The version the SDK is targeting should be below this value
+        Assert.assertFalse(Utils.API(34));
     }
 
     @Test
@@ -166,5 +151,86 @@ public class UtilsTests {
         Assert.assertEquals(123, segm.get("2"));
         Assert.assertEquals(345.33d, segm.get("3"));
         Assert.assertEquals(false, segm.get("4"));
+    }
+
+    /**
+     * Make sure that nothing bad happens when providing null segmentation
+     */
+    @Test
+    public void testTruncateSegmentationValues_null() {
+        Utils.truncateSegmentationValues(null, 10, "someTag", mock(ModuleLog.class));
+        Assert.assertTrue(true);
+    }
+
+    /**
+     * Make sure that nothing bad happens when providing empty segmentation
+     */
+    @Test
+    public void testTruncateSegmentationValues_empty() {
+        Map<String, Object> values = new HashMap<>();
+        Utils.truncateSegmentationValues(values, 10, "someTag", mock(ModuleLog.class));
+        Assert.assertTrue(true);
+    }
+
+    /**
+     * Make sure that nothing bad happens when providing segmentation with values under limit
+     */
+    @Test
+    public void testTruncateSegmentationValues_underLimit() {
+        Map<String, Object> values = new HashMap<>();
+        values.put("a1", "1");
+        values.put("a2", "2");
+        values.put("a3", "3");
+        values.put("a4", "4");
+        Utils.truncateSegmentationValues(values, 6, "someTag", mock(ModuleLog.class));
+
+        Assert.assertEquals(4, values.size());
+        Assert.assertEquals("1", values.get("a1"));
+        Assert.assertEquals("2", values.get("a2"));
+        Assert.assertEquals("3", values.get("a3"));
+        Assert.assertEquals("4", values.get("a4"));
+    }
+
+    /**
+     * Make sure that values are truncated when they are more then the limit
+     */
+    @Test
+    public void testTruncateSegmentationValues_aboveLimit() {
+        Map<String, Object> values = new HashMap<>();
+        values.put("a1", "1");
+        values.put("a2", "2");
+        values.put("a3", "3");
+        values.put("a4", "4");
+        Utils.truncateSegmentationValues(values, 2, "someTag", mock(ModuleLog.class));
+
+        Assert.assertEquals(2, values.size());
+        //after inspecting what is returned in the debugger, it should have the values of "a2" and "a4"
+        //Assert.assertEquals("2", values.get("a2"));
+        //Assert.assertEquals("4", values.get("a4"));
+    }
+
+    @Test
+    public void fillJSONIfValuesNotEmpty_noValues() {
+        final JSONObject mockJSON = mock(JSONObject.class);
+        Utils.fillJSONIfValuesNotEmpty(mockJSON);
+        verifyZeroInteractions(mockJSON);
+    }
+
+    @Test
+    public void fillJSONIfValuesNotEmpty_oddNumberOfValues() {
+        final JSONObject mockJSON = mock(JSONObject.class);
+        Utils.fillJSONIfValuesNotEmpty(mockJSON, "key1", "value1", "key2");
+        verifyZeroInteractions(mockJSON);
+    }
+
+    @Test
+    public void fillJSONIfValuesNotEmpty() throws JSONException {
+        final JSONObject json = new JSONObject();
+        Utils.fillJSONIfValuesNotEmpty(json, "key1", "value1", "key2", null, "key3", "value3", "key4", "", "key5", "value5");
+        assertEquals("value1", json.get("key1"));
+        assertFalse(json.has("key2"));
+        assertEquals("value3", json.get("key3"));
+        assertFalse(json.has("key4"));
+        assertEquals("value5", json.get("key5"));
     }
 }

@@ -8,6 +8,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 
 import static androidx.test.InstrumentationRegistry.getContext;
+import static org.mockito.Mockito.mock;
 
 @RunWith(AndroidJUnit4.class)
 public class ModuleBaseTests {
@@ -15,7 +16,7 @@ public class ModuleBaseTests {
 
     @Before
     public void setUp() {
-        final CountlyStore countlyStore = new CountlyStore(getContext());
+        final CountlyStore countlyStore = new CountlyStore(getContext(), mock(ModuleLog.class));
         countlyStore.clear();
 
         mCountly = new Countly();
@@ -29,7 +30,7 @@ public class ModuleBaseTests {
     //making sure all needed modules are added
     @Test
     public void checkup() {
-        Assert.assertEquals(11, mCountly.modules.size());
+        Assert.assertEquals(15, mCountly.modules.size());
     }
 
     //just making sure nothing throws exceptions

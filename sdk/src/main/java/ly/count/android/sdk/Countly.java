@@ -25,16 +25,10 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.Application;
 import android.content.Context;
-import android.content.Intent;
 import android.content.res.Configuration;
-import android.net.Uri;
 import android.os.Bundle;
-import android.util.Log;
-import java.io.PrintWriter;
-import java.io.StringWriter;
+import androidx.annotation.NonNull;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -48,32 +42,43 @@ import java.util.concurrent.TimeUnit;
  * This class is the public API for the Countly Android SDK.
  * Get more details <a href="https://github.com/Countly/countly-sdk-android">here</a>.
  */
-@SuppressWarnings("JavadocReference")
 public class Countly {
 
-    private String DEFAULT_COUNTLY_SDK_VERSION_STRING = "20.11.0";
+    private final String DEFAULT_COUNTLY_SDK_VERSION_STRING = "23.6.0";
+
     /**
      * Used as request meta data on every request
      */
-    private String DEFAULT_COUNTLY_SDK_NAME = "java-native-android";
+    private final String DEFAULT_COUNTLY_SDK_NAME = "java-native-android";
 
     /**
      * Current version of the Count.ly Android SDK as a displayable string.
      */
     public String COUNTLY_SDK_VERSION_STRING = DEFAULT_COUNTLY_SDK_VERSION_STRING;
+
     /**
      * Used as request meta data on every request
      */
     public String COUNTLY_SDK_NAME = DEFAULT_COUNTLY_SDK_NAME;
+
     /**
      * Default string used in the begin session metrics if the
      * app version cannot be found.
      */
     protected static final String DEFAULT_APP_VERSION = "1.0";
+
     /**
      * Tag used in all logging in the Count.ly SDK.
      */
     public static final String TAG = "Countly";
+
+    /**
+     * Countly internal logger
+     * Should not be used outside of the SDK
+     * No guarantees of not breaking functionality
+     * Exposed only for the SDK push implementation
+     */
+    public ModuleLog L = new ModuleLog();
 
     /**
      * Broadcast sent when consent set is changed
@@ -84,14 +89,15 @@ public class Countly {
      * Determines how many custom events can be queued locally before
      * an attempt is made to submit them to a Count.ly server.
      */
-    private static int EVENT_QUEUE_SIZE_THRESHOLD = 10;
+    static int EVENT_QUEUE_SIZE_THRESHOLD = 100;
+
     /**
-     * How often onTimer() is called.
+     * How often onTimer() is called. This is the default value.
      */
     private static final long TIMER_DELAY_IN_SECONDS = 60;
 
-    protected static List<String> publicKeyPinCertificates;
-    protected static List<String> certificatePinCertificates;
+    protected static String[] publicKeyPinCertificates;
+    protected static String[] certificatePinCertificates;
 
     /**
      * Enum used in Countly.initMessaging() method which controls what kind of
@@ -113,6 +119,15 @@ public class Countly {
         HMS,    // Huawei
     }
 
+    //SDK limit defaults
+    final int maxKeyLengthDefault = 128;
+    final int maxValueSizeDefault = 256;
+    final int maxSegmentationValuesDefault = 100;
+    final int maxBreadcrumbCountDefault = 100;
+    final int maxStackTraceLinesPerThreadDefault = 30;
+    final int maxStackTraceLineLengthDefault = 200;
+    final int maxStackTraceThreadCountDefault = 30;
+
     // see http://stackoverflow.com/questions/7048198/thread-safe-singletons-in-java
     private static class SingletonHolder {
         @SuppressLint("StaticFieldLeak")
@@ -122,9 +137,13 @@ public class Countly {
     ConnectionQueue connectionQueue_;
     private final ScheduledExecutorService timerService_;
     private ScheduledFuture<?> timerFuture = null;
-    EventQueue eventQueue_;
     private int activityCount_;
     boolean disableUpdateSessionRequests_ = false;//todo, move to module after 'setDisableUpdateSessionRequests' is removed
+
+    boolean sdkIsInitialised = false;
+
+    BaseInfoProvider baseInfoProvider;
+    RequestQueueProvider requestQueueProvider;
 
     //w - warnings
     //e - errors
@@ -147,26 +166,16 @@ public class Countly {
     ModuleDeviceId moduleDeviceId = null;
     ModuleLocation moduleLocation = null;
     ModuleFeedback moduleFeedback = null;
+    ModuleRequestQueue moduleRequestQueue = null;
+    ModuleAttribution moduleAttribution = null;
+    ModuleUserProfile moduleUserProfile = null;
+    ModuleConfiguration moduleConfiguration = null;
 
-    //user data access
-    public static UserData userData;
-
-    //view related things
-    boolean autoViewTracker = false;//todo, move to module after "setViewTracking" is removed
-    boolean automaticTrackingShouldUseShortName = false;//flag for using short names | todo, move to module after setter is removed
-
-    //if set to true, it will automatically download remote configs on module startup
-    boolean remoteConfigAutomaticUpdateEnabled = false;//todo, move to module after setter is removed
-    RemoteConfigCallback remoteConfigInitCallback = null;//todo, move to module after setter is removed
+    //reference to countly store
+    CountlyStore countlyStore;
 
     //overrides
-    private boolean isHttpPostForced = false;//when true, all data sent to the server will be sent using HTTP POST
-
-    //app crawlers
-    private boolean shouldIgnoreCrawlers = true;//ignore app crawlers by default
-    private boolean deviceIsAppCrawler = false;//by default assume that device is not a app crawler
-    @SuppressWarnings("ArraysAsListWithZeroOrOneArgument")
-    private final List<String> appCrawlerNames = new ArrayList<>(Arrays.asList("Calypso AppCrawler"));//List against which device name is checked to determine if device is app crawler
+    boolean isHttpPostForced = false;//when true, all data sent to the server will be sent using HTTP POST
 
     //push related
     private boolean addMetadataToPushIntents = false;// a flag that indicates if metadata should be added to push notification intents
@@ -174,38 +183,23 @@ public class Countly {
     //internal flags
     private boolean calledAtLeastOnceOnStart = false;//flag for if the onStart function has been called at least once
 
-    //attribution
-    protected boolean isAttributionEnabled = true;
-
     protected boolean isBeginSessionSent = false;
 
     //custom request header fields
     Map<String, String> requestHeaderCustomValues;
 
-    static long applicationStart = -1;
-
-    //GDPR
-    protected boolean requiresConsent = false;
-
-    final Map<String, Boolean> featureConsentValues = new HashMap<>();
-    private final Map<String, String[]> groupedFeatures = new HashMap<>();
-    final List<String> collectedConsentChanges = new ArrayList<>();
-
-    Boolean delayedPushConsent = null;//if this is set, consent for push has to be set before finishing init and sending push changes
-    boolean delayedLocationErasure = false;//if location needs to be cleared at the end of init
+    static long applicationStart = System.currentTimeMillis();
 
     String[] locationFallback;//temporary used until location can't be set before init
 
-    private boolean appLaunchDeepLink = true;
-
-    CountlyConfig config_ = null;
+    protected CountlyConfig config_ = null;
 
     public static class CountlyFeatureNames {
         public static final String sessions = "sessions";
         public static final String events = "events";
         public static final String views = "views";
-        //public static final String scrolls = "scrolls";
-        //public static final String clicks = "clicks";
+        public static final String scrolls = "scrolls";
+        public static final String clicks = "clicks";
         //public static final String forms = "forms";
         public static final String location = "location";
         public static final String crashes = "crashes";
@@ -218,22 +212,6 @@ public class Countly {
         public static final String remoteConfig = "remote-config";
         //public static final String accessoryDevices = "accessory-devices";
     }
-
-    //a list of valid feature names that are used for checking
-    protected final String[] validFeatureNames = new String[] {
-        CountlyFeatureNames.sessions,
-        CountlyFeatureNames.events,
-        CountlyFeatureNames.views,
-        CountlyFeatureNames.location,
-        CountlyFeatureNames.crashes,
-        CountlyFeatureNames.attribution,
-        CountlyFeatureNames.users,
-        CountlyFeatureNames.push,
-        CountlyFeatureNames.starRating,
-        CountlyFeatureNames.remoteConfig,
-        CountlyFeatureNames.apm,
-        CountlyFeatureNames.feedback
-    };
 
     /**
      * Returns the Countly singleton.
@@ -253,7 +231,6 @@ public class Countly {
 
     private void staticInit() {
         connectionQueue_ = new ConnectionQueue();
-        Countly.userData = new UserData(connectionQueue_);
         startTimerService(timerService_, timerFuture, TIMER_DELAY_IN_SECONDS);
     }
 
@@ -263,11 +240,8 @@ public class Countly {
         }
 
         //minimum delay of 1 second
-        //maximum delay if 10 minutes
         if (timerDelay < 1) {
             timerDelay = 1;
-        } else if (timerDelay > 600) {
-            timerDelay = 600;
         }
 
         timerFuture = service.scheduleWithFixedDelay(new Runnable() {
@@ -281,139 +255,47 @@ public class Countly {
     /**
      * Initializes the Countly SDK. Call from your main Activity's onCreate() method.
      * Must be called before other SDK methods can be used.
-     * Device ID is supplied by OpenUDID service if available, otherwise Advertising ID is used.
-     * BE CAUTIOUS!!!! If neither OpenUDID, nor Advertising ID is available, Countly will ignore this user.
-     *
-     * @param context application context
-     * @param serverURL URL of the Countly server to submit data to; use "https://try.count.ly" for Countly trial server
-     * @param appKey app key for the application being tracked; find in the Countly Dashboard under Management &gt; Applications
-     * @return Countly instance for easy method chaining
-     * @throws IllegalArgumentException if context, serverURL, appKey, or deviceID are invalid
-     * @throws IllegalStateException if the Countly SDK has already been initialized
-     * @deprecated use {@link CountlyConfig} to pass data to init.
-     */
-    public Countly init(final Context context, final String serverURL, final String appKey) {
-        return init(context, serverURL, appKey, null, DeviceId.Type.OPEN_UDID);
-    }
-
-    /**
-     * Initializes the Countly SDK. Call from your main Activity's onCreate() method.
-     * Must be called before other SDK methods can be used.
-     *
-     * @param context application context
-     * @param serverURL URL of the Countly server to submit data to
-     * @param appKey app key for the application being tracked; find in the Countly Dashboard under Management &gt; Applications
-     * @param deviceID unique ID for the device the app is running on; note that null in deviceID means that Countly will fall back to OpenUDID, then, if it's not available, to Google Advertising ID
-     * @return Countly instance for easy method chaining
-     * @throws IllegalArgumentException if context, serverURL, appKey, or deviceID are invalid
-     * @throws IllegalStateException if init has previously been called with different values during the same application instance
-     * @deprecated use {@link CountlyConfig} to pass data to init.
-     */
-    public Countly init(final Context context, final String serverURL, final String appKey, final String deviceID) {
-        return init(context, serverURL, appKey, deviceID, null);
-    }
-
-    /**
-     * Initializes the Countly SDK. Call from your main Activity's onCreate() method.
-     * Must be called before other SDK methods can be used.
-     *
-     * @param context application context
-     * @param serverURL URL of the Countly server to submit data to
-     * @param appKey app key for the application being tracked; find in the Countly Dashboard under Management &gt; Applications
-     * @param deviceID unique ID for the device the app is running on; note that null in deviceID means that Countly will fall back to OpenUDID, then, if it's not available, to Google Advertising ID
-     * @param idMode enum value specifying which device ID generation strategy Countly should use: OpenUDID or Google Advertising ID
-     * @return Countly instance for easy method chaining
-     * @throws IllegalArgumentException if context, serverURL, appKey, or deviceID are invalid
-     * @throws IllegalStateException if init has previously been called with different values during the same application instance
-     * @deprecated use {@link CountlyConfig} to pass data to init.
-     */
-    public synchronized Countly init(final Context context, final String serverURL, final String appKey, final String deviceID, DeviceId.Type idMode) {
-        return init(context, serverURL, appKey, deviceID, idMode, -1, null, null, null, null);
-    }
-
-    /**
-     * Initializes the Countly SDK. Call from your main Activity's onCreate() method.
-     * Must be called before other SDK methods can be used.
-     *
-     * @param context application context
-     * @param serverURL URL of the Countly server to submit data to
-     * @param appKey app key for the application being tracked; find in the Countly Dashboard under Management &gt; Applications
-     * @param deviceID unique ID for the device the app is running on; note that null in deviceID means that Countly will fall back to OpenUDID, then, if it's not available, to Google Advertising ID
-     * @param idMode enum value specifying which device ID generation strategy Countly should use: OpenUDID or Google Advertising ID
-     * @param starRatingLimit sets the limit after how many sessions, for each apps version, the automatic star rating dialog is shown
-     * @param starRatingCallback the callback function that will be called from the automatic star rating dialog
-     * @param starRatingTextTitle the shown title text for the star rating dialogs
-     * @param starRatingTextMessage the shown message text for the star rating dialogs
-     * @param starRatingTextDismiss the shown dismiss button text for the shown star rating dialogs
-     * @return Countly instance for easy method chaining
-     * @throws IllegalArgumentException if context, serverURL, appKey, or deviceID are invalid
-     * @throws IllegalStateException if init has previously been called with different values during the same application instance
-     * @deprecated use {@link CountlyConfig} to pass data to init.
-     */
-    public synchronized Countly init(final Context context, String serverURL, final String appKey, final String deviceID, DeviceId.Type idMode,
-        int starRatingLimit, final CountlyStarRating.RatingCallback starRatingCallback, String starRatingTextTitle, String starRatingTextMessage, String starRatingTextDismiss) {
-        CountlyConfig config = new CountlyConfig();
-        config.setContext(context).setServerURL(serverURL).setAppKey(appKey).setDeviceId(deviceID)
-            .setStarRatingTextTitle(starRatingTextTitle).setStarRatingTextMessage(starRatingTextMessage)
-            .setStarRatingTextDismiss(starRatingTextDismiss)
-            .setIdMode(idMode).setStarRatingSessionLimit(starRatingLimit).setStarRatingCallback(new StarRatingCallback() {
-            @Override
-            public void onRate(int rating) {
-                if (starRatingCallback != null) {
-                    starRatingCallback.onRate(rating);
-                }
-            }
-
-            @Override
-            public void onDismiss() {
-                if (starRatingCallback != null) {
-                    starRatingCallback.onDismiss();
-                }
-            }
-        });
-        return init(config);
-    }
-
-    /**
-     * Initializes the Countly SDK. Call from your main Activity's onCreate() method.
-     * Must be called before other SDK methods can be used.
+     * To initialise the SDK, you must pass a CountlyConfig object that contains
+     * all the necessary information for setting up the SDK
      *
      * @param config contains all needed information to init SDK
      */
     public synchronized Countly init(CountlyConfig config) {
+        if (config == null) {
+            throw new IllegalArgumentException("Can't init SDK with 'null' config");
+        }
+
         //enable logging
         if (config.loggingEnabled) {
             //enable logging before any potential logging calls
             setLoggingEnabled(true);
         }
 
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Init] Initializing Countly SDk version " + COUNTLY_SDK_VERSION_STRING);
+        L.SetListener(config.providedLogCallback);
+
+        if (COUNTLY_SDK_NAME.equals(DEFAULT_COUNTLY_SDK_NAME) && COUNTLY_SDK_VERSION_STRING.equals(DEFAULT_COUNTLY_SDK_VERSION_STRING)) {
+            L.d("[Init] Initializing Countly [" + COUNTLY_SDK_NAME + "] SDK version [" + COUNTLY_SDK_VERSION_STRING + "]");
+        } else {
+            L.d("[Init] Initializing Countly [" + COUNTLY_SDK_NAME + "] SDK version [" + COUNTLY_SDK_VERSION_STRING + "] default name[" + DEFAULT_COUNTLY_SDK_NAME + "] default version[" + DEFAULT_COUNTLY_SDK_VERSION_STRING + "]");
         }
 
         if (config.context == null) {
-            throw new IllegalArgumentException("valid context is required in Countly init, but was provided 'null'");
+            if (config.application != null) {
+                L.d("[Init] No explicit context provided. Using context from the provided application class");
+                config.context = config.application;
+            } else {
+                throw new IllegalArgumentException("valid context is required in Countly init, but was provided 'null'");
+            }
+        } else {
+            L.d("[Init] Using explicitly provided context");
         }
 
         if (!UtilsNetworking.isValidURL(config.serverURL)) {
             throw new IllegalArgumentException("valid serverURL is required");
         }
 
-        //enable unhandled crash reporting
-        if (config.enableUnhandledCrashReporting) {
-            enableCrashReporting();
-        }
-
-        //react to given consent
-        if (config.shouldRequireConsent) {
-            setRequiresConsent(true);
-            setConsentInternal(config.enabledFeatureNames, true);
-        }
-
         if (config.serverURL.charAt(config.serverURL.length() - 1) == '/') {
-            if (isLoggingEnabled()) {
-                Log.v(Countly.TAG, "[Init] Removing trailing '/' from provided server url");
-            }
+            L.v("[Init] Removing trailing '/' from provided server url");
             config.serverURL = config.serverURL.substring(0, config.serverURL.length() - 1);//removing trailing '/' from server url
         }
 
@@ -422,39 +304,18 @@ public class Countly {
         }
 
         if (config.application == null) {
-            if (isLoggingEnabled()) {
-                Log.w(Countly.TAG, "[Init] Initialising the SDK without providing the application class is deprecated");
-            }
+            L.i("[Init] Initialising the SDK without providing the application class");
         }
 
         if (config.deviceID != null && config.deviceID.length() == 0) {
             //device ID is provided but it's a empty string
-            throw new IllegalArgumentException("valid deviceID is required, but was provided as empty String");
-        }
-        if (config.idMode == DeviceId.Type.TEMPORARY_ID) {
-            throw new IllegalArgumentException("Temporary_ID type can't be provided during init");
-        }
-        if (config.deviceID == null && config.idMode == null) {
-            //device ID was not provided and no preferred mode specified. Choosing default
-            config.idMode = DeviceId.Type.OPEN_UDID;
-        }
-        if (config.idMode == DeviceId.Type.DEVELOPER_SUPPLIED && config.deviceID == null) {
-            throw new IllegalArgumentException("Valid device ID has to be provided with the Developer_Supplied device ID type");
-        }
-        if (config.deviceID == null && config.idMode == DeviceId.Type.ADVERTISING_ID && !AdvertisingIdAdapter.isAdvertisingIdAvailable()) {
-            //choosing advertising ID as type, but it's available on this device
-            throw new IllegalArgumentException("valid deviceID is required because Advertising ID is not available (you need to include Google Play services 4.0+ into your project)");
-        }
-        if (eventQueue_ != null && (!connectionQueue_.getServerURL().equals(config.serverURL) ||
-            !connectionQueue_.getAppKey().equals(config.appKey) ||
-            !DeviceId.deviceIDEqualsNullSafe(config.deviceID, config.idMode, connectionQueue_.getDeviceId()))) {
-            //not sure if this needed
-            throw new IllegalStateException("Countly cannot be reinitialized with different values");
+            throw new IllegalArgumentException("valid deviceID is required, but was provided as empty String");//todo rework into a fallback mode
         }
 
-        if (isLoggingEnabled()) {
-            Log.i(Countly.TAG, "[Init] Checking init parameters");
-            Log.i(Countly.TAG, "[Init] Is consent required? [" + requiresConsent + "]");
+        L.d("[Init] SDK initialised with the URL:[" + config.serverURL + "] and the appKey:[" + config.appKey + "]");
+
+        if (L.logEnabled()) {
+            L.i("[Init] Checking init parameters");
 
             // Context class hierarchy
             // Context
@@ -473,7 +334,7 @@ public class Countly {
                 contextText += ", it's superclass: [" + contextSuperClass.getSimpleName() + "]";
             }
 
-            Log.i(Countly.TAG, contextText);
+            L.i(contextText);
         }
 
         //set internal context, it's allowed to be changed on the second init call
@@ -481,25 +342,155 @@ public class Countly {
 
         // if we get here and eventQueue_ != null, init is being called again with the same values,
         // so there is nothing to do, because we are already initialized with those values
-        if (eventQueue_ == null) {
-            if (isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[Init] About to init internal systems");
-            }
+        if (!sdkIsInitialised) {
+            L.d("[Init] About to init internal systems");
 
             config_ = config;
 
+            // Have a look at the SDK limit values
+            if (config.maxKeyLength != null) {
+                if (config.maxKeyLength < 1) {
+                    config.maxKeyLength = 1;
+                    L.w("[Init] provided 'maxKeyLength' is less than '1'. Setting it to '1'.");
+                }
+                L.i("[Init] provided 'maxKeyLength' override:[" + config.maxKeyLength + "]");
+            } else {
+                config.maxKeyLength = maxKeyLengthDefault;
+            }
+
+            if (config.maxValueSize != null) {
+                if (config.maxValueSize < 1) {
+                    config.maxValueSize = 1;
+                    L.w("[Init] provided 'maxValueSize' is less than '1'. Setting it to '1'.");
+                }
+                L.i("[Init] provided 'maxValueSize' override:[" + config.maxValueSize + "]");
+            } else {
+                config.maxValueSize = maxValueSizeDefault;
+            }
+
+            if (config.maxSegmentationValues != null) {
+                if (config.maxSegmentationValues < 1) {
+                    config.maxSegmentationValues = 1;
+                    L.w("[Init] provided 'maxSegmentationValues' is less than '1'. Setting it to '1'.");
+                }
+                L.i("[Init] provided 'maxSegmentationValues' override:[" + config.maxSegmentationValues + "]");
+            } else {
+                config.maxSegmentationValues = maxSegmentationValuesDefault;
+            }
+
+            if (config.maxBreadcrumbCount != null) {
+                if (config.maxBreadcrumbCount < 1) {
+                    config.maxBreadcrumbCount = 1;
+                    L.w("[Init] provided 'maxBreadcrumbCount' is less than '1'. Setting it to '1'.");
+                }
+                L.i("[Init] provided 'maxBreadcrumbCount' override:[" + config.maxBreadcrumbCount + "]");
+            } else {
+                config.maxBreadcrumbCount = maxBreadcrumbCountDefault;
+            }
+
+            if (config.maxStackTraceLinesPerThread != null) {
+                if (config.maxStackTraceLinesPerThread < 1) {
+                    config.maxStackTraceLinesPerThread = 1;
+                    L.w("[Init] provided 'maxStackTraceLinesPerThread' is less than '1'. Setting it to '1'.");
+                }
+                L.i("[Init] provided 'maxStackTraceLinesPerThread' override:[" + config.maxStackTraceLinesPerThread + "]");
+            } else {
+                config.maxStackTraceLinesPerThread = maxStackTraceLinesPerThreadDefault;
+            }
+
+            if (config.maxStackTraceLineLength != null) {
+                if (config.maxStackTraceLineLength < 1) {
+                    config.maxStackTraceLineLength = 1;
+                    L.w("[Init] provided 'maxStackTraceLineLength' is less than '1'. Setting it to '1'.");
+                }
+                L.i("[Init] provided 'maxStackTraceLineLength' override:[" + config.maxStackTraceLineLength + "]");
+            } else {
+                config.maxStackTraceLineLength = maxStackTraceLineLengthDefault;
+            }
+
             if (config.sessionUpdateTimerDelay != null) {
                 //if we need to change the timer delay, do that first
+                L.d("[Init] Setting custom session update timer delay, [" + config.sessionUpdateTimerDelay + "]");
                 startTimerService(timerService_, timerFuture, config.sessionUpdateTimerDelay);
             }
 
-            final CountlyStore countlyStore;
+            if (config.explicitStorageModeEnabled) {
+                L.i("[Init] Explicit storage mode is being enabled");
+            }
+
+            //set or create the CountlyStore
             if (config.countlyStore != null) {
                 //we are running a test and using a mock object
                 countlyStore = config.countlyStore;
             } else {
-                countlyStore = new CountlyStore(config.context);
+                countlyStore = new CountlyStore(config.context, L, config.explicitStorageModeEnabled);
                 config.setCountlyStore(countlyStore);
+            }
+
+            if (config.maxRequestQueueSize < 1) {
+                L.e("[Init] provided request queue size is less than 1. Replacing it with 1.");
+                config.maxRequestQueueSize = 1;
+            }
+            L.d("[Init] request queue size set to [" + config.maxRequestQueueSize + "]");
+            countlyStore.setLimits(config.maxRequestQueueSize);
+
+            if (config.storageProvider == null) {
+                // outside of tests this should be null
+                config.storageProvider = config.countlyStore;
+            } else {
+                L.d("[Init] Custom event storage provider was provided");
+            }
+
+            if (config.eventQueueProvider == null) {
+                config.eventQueueProvider = countlyStore;
+            } else {
+                L.d("[Init] Custom event queue provider was provided");
+            }
+
+            if (config.requestQueueProvider == null) {
+                config.requestQueueProvider = connectionQueue_;
+            } else {
+                L.d("[Init] Custom request queue provider was provided");
+            }
+
+            if (config.safeViewIDGenerator == null) {
+                //if we didn't override this for a test
+                config.safeViewIDGenerator = new SafeIDGenerator() {
+                    @NonNull @Override public String GenerateValue() {
+                        return Utils.safeRandomVal();
+                    }
+                };
+            }
+
+            if (config.safeEventIDGenerator == null) {
+                //if we didn't override this for a test
+                config.safeEventIDGenerator = new SafeIDGenerator() {
+                    @NonNull @Override public String GenerateValue() {
+                        return Utils.safeRandomVal();
+                    }
+                };
+            }
+
+            if (config.immediateRequestGenerator == null) {
+                config.immediateRequestGenerator = new ImmediateRequestGenerator() {
+                    @Override public ImmediateRequestI CreateImmediateRequestMaker() {
+                        return (new ImmediateRequestMaker());
+                    }
+                };
+            }
+
+            if (config.metricProviderOverride != null) {
+                L.d("[Init] Custom metric provider was provided");
+            }
+            config.deviceInfo = new DeviceInfo(config.metricProviderOverride);
+
+            if (config.tamperingProtectionSalt != null) {
+                L.d("[Init] Parameter tampering protection salt set");
+            }
+
+            if (connectionQueue_ == null) {
+                L.e("[Init] SDK failed to initialize because the connection queue failed to be created");
+                return this;
             }
 
             //check legacy access methods
@@ -512,11 +503,26 @@ public class Countly {
                 config.locationIpAddress = locationFallback[3];
             }
 
+            //perform data migration if needed
+            try {
+                Map<String, Object> migrationParams = new HashMap<>();
+                migrationParams.put(MigrationHelper.key_from_0_to_1_custom_id_set, config.deviceID != null);
+
+                MigrationHelper mHelper = new MigrationHelper(config.storageProvider, L);
+                mHelper.doWork(migrationParams);
+            } catch (Exception ex) {
+                L.e("[Init] SDK failed while performing data migration. SDK is not capable to initialize.");
+                return this;
+            }
+
             //initialise modules
+            moduleConfiguration = new ModuleConfiguration(this, config);
+            moduleRequestQueue = new ModuleRequestQueue(this, config);
             moduleConsent = new ModuleConsent(this, config);
             moduleDeviceId = new ModuleDeviceId(this, config);
             moduleCrash = new ModuleCrash(this, config);
             moduleEvents = new ModuleEvents(this, config);
+            moduleUserProfile = new ModuleUserProfile(this, config);//this has to be set before the session module so that we can update remote config before sending anything session related
             moduleViews = new ModuleViews(this, config);
             moduleRatings = new ModuleRatings(this, config);
             moduleSessions = new ModuleSessions(this, config);
@@ -524,12 +530,16 @@ public class Countly {
             moduleAPM = new ModuleAPM(this, config);
             moduleLocation = new ModuleLocation(this, config);
             moduleFeedback = new ModuleFeedback(this, config);
+            moduleAttribution = new ModuleAttribution(this, config);
 
             modules.clear();
+            modules.add(moduleConfiguration);
+            modules.add(moduleRequestQueue);
             modules.add(moduleConsent);
             modules.add(moduleDeviceId);
             modules.add(moduleCrash);
             modules.add(moduleEvents);
+            modules.add(moduleUserProfile);//this has to be set before the session module so that we can update remote config before sending anything session related
             modules.add(moduleViews);
             modules.add(moduleRatings);
             modules.add(moduleSessions);
@@ -537,57 +547,98 @@ public class Countly {
             modules.add(moduleAPM);
             modules.add(moduleLocation);
             modules.add(moduleFeedback);
+            modules.add(moduleAttribution);
 
-            if (isLoggingEnabled()) {
-                Log.i(Countly.TAG, "[Init] Finished initialising modules");
+            if (config.testModuleListener != null) {
+                modules.add(config.testModuleListener);
             }
 
-            //init other things
-            if (isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[Init] Currently cached advertising ID [" + countlyStore.getCachedAdvertisingId() + "]");
+            //add missing providers
+            moduleConfiguration.consentProvider = config.consentProvider;
+            moduleRequestQueue.consentProvider = config.consentProvider;
+            moduleRequestQueue.deviceIdProvider = config.deviceIdProvider;
+            moduleConsent.eventProvider = config.eventProvider;
+            moduleConsent.deviceIdProvider = config.deviceIdProvider;
+            moduleDeviceId.eventProvider = config.eventProvider;
+            moduleCrash.eventProvider = config.eventProvider;
+            moduleEvents.viewIdProvider = config.viewIdProvider;
+
+            baseInfoProvider = config.baseInfoProvider;
+            requestQueueProvider = config.requestQueueProvider;
+
+            L.i("[Init] Finished initialising modules");
+
+            if (config.customNetworkRequestHeaders != null) {
+                L.i("[Countly] Calling addCustomNetworkRequestHeaders");
+                requestHeaderCustomValues = config.customNetworkRequestHeaders;
+
+                connectionQueue_.setRequestHeaderCustomValues(requestHeaderCustomValues);
             }
-            AdvertisingIdAdapter.cacheAdvertisingID(config.context, countlyStore);
 
-            addCustomNetworkRequestHeaders(config.customNetworkRequestHeaders);
-            setHttpPostForced(config.httpPostForced);
-            enableParameterTamperingProtectionInternal(config.tamperingProtectionSalt);
+            if (config.httpPostForced) {
+                L.d("[Init] Setting HTTP POST to be forced");
+                isHttpPostForced = config.httpPostForced;
+            }
 
-            setPushIntentAddMetadata(config.pushIntentAddMetadata);
+            if (config.tamperingProtectionSalt != null) {
+                L.d("[Init] Enabling tamper protection");
+                ConnectionProcessor.salt = config.tamperingProtectionSalt;
+            }
+
+            if (config.pushIntentAddMetadata) {
+                L.d("[Init] Enabling push intent metadata");
+                addMetadataToPushIntents = config.pushIntentAddMetadata;
+            }
 
             if (config.eventQueueSizeThreshold != null) {
-                setEventQueueSizeToSend(config.eventQueueSizeThreshold);
+                L.d("[Init] Setting event queue size: [" + config.eventQueueSizeThreshold + "]");
+
+                if (config.eventQueueSizeThreshold < 1) {
+                    L.d("[Init] queue size can't be less than zero");
+                    config.eventQueueSizeThreshold = 1;
+                }
+
+                EVENT_QUEUE_SIZE_THRESHOLD = config.eventQueueSizeThreshold;
             }
 
             if (config.publicKeyPinningCertificates != null) {
-                enablePublicKeyPinning(Arrays.asList(config.publicKeyPinningCertificates));
+                sharedInstance().L.i("[Init] Enabling public key pinning");
+                publicKeyPinCertificates = config.publicKeyPinningCertificates;
             }
 
             if (config.certificatePinningCertificates != null) {
-                enableCertificatePinning(Arrays.asList(config.certificatePinningCertificates));
+                Countly.sharedInstance().L.i("[Init] Enabling certificate pinning");
+                certificatePinCertificates = config.certificatePinningCertificates;
             }
-
-            if (config.enableAttribution != null) {
-                setEnableAttribution(config.enableAttribution);
-            }
-
-            //app crawler check
-            shouldIgnoreCrawlers = config.shouldIgnoreAppCrawlers;
-            if (config.appCrawlerNames != null) {
-                Collections.addAll(Arrays.asList(config.appCrawlerNames));
-            }
-
-            checkIfDeviceIsAppCrawler();
 
             //initialize networking queues
-            connectionQueue_.setServerURL(config.serverURL);
-            connectionQueue_.setAppKey(config.appKey);
-            connectionQueue_.setCountlyStore(countlyStore);
-            connectionQueue_.setDeviceId(config.deviceIdInstance);
+            connectionQueue_.L = L;
+            connectionQueue_.configProvider = config.configProvider;
+            connectionQueue_.consentProvider = moduleConsent;
+            connectionQueue_.moduleRequestQueue = moduleRequestQueue;
+            connectionQueue_.deviceInfo = config.deviceInfo;
+            connectionQueue_.setStorageProvider(config.storageProvider);
+            connectionQueue_.setupSSLContext();
+            connectionQueue_.setBaseInfoProvider(config.baseInfoProvider);
+            connectionQueue_.setDeviceId(config.deviceIdProvider);
             connectionQueue_.setRequestHeaderCustomValues(requestHeaderCustomValues);
             connectionQueue_.setMetricOverride(config.metricOverride);
             connectionQueue_.setContext(context_);
+            connectionQueue_.requestInfoProvider = new RequestInfoProvider() {
+                @Override public boolean isHttpPostForced() {
+                    return requestQueue().isHttpPostForced();
+                }
 
-            eventQueue_ = new EventQueue(countlyStore);
+                @Override public boolean isDeviceAppCrawler() {
+                    return requestQueue().isDeviceAppCrawler();
+                }
+
+                @Override public boolean ifShouldIgnoreCrawlers() {
+                    return requestQueue().ifShouldIgnoreCrawlers();
+                }
+            };
+
+            sdkIsInitialised = true;
             //AFTER THIS POINT THE SDK IS COUNTED AS INITIALISED
 
             //set global application listeners
@@ -595,9 +646,8 @@ public class Countly {
                 config.application.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
                     @Override
                     public void onActivityCreated(Activity activity, Bundle bundle) {
-                        if (isLoggingEnabled()) {
-                            String actName = activity.getClass().getSimpleName();
-                            Log.d(Countly.TAG, "[Countly] onActivityCreated, " + actName);
+                        if (L.logEnabled()) {
+                            L.d("[Countly] onActivityCreated, " + activity.getClass().getSimpleName());
                         }
                         for (ModuleBase module : modules) {
                             module.callbackOnActivityCreated(activity);
@@ -606,9 +656,8 @@ public class Countly {
 
                     @Override
                     public void onActivityStarted(Activity activity) {
-                        if (isLoggingEnabled()) {
-                            String actName = activity.getClass().getSimpleName();
-                            Log.d(Countly.TAG, "[Countly] onActivityStarted, " + actName);
+                        if (L.logEnabled()) {
+                            L.d("[Countly] onActivityStarted, " + activity.getClass().getSimpleName());
                         }
                         for (ModuleBase module : modules) {
                             module.callbackOnActivityStarted(activity);
@@ -617,9 +666,8 @@ public class Countly {
 
                     @Override
                     public void onActivityResumed(Activity activity) {
-                        if (isLoggingEnabled()) {
-                            String actName = activity.getClass().getSimpleName();
-                            Log.d(Countly.TAG, "[Countly] onActivityResumed, " + actName);
+                        if (L.logEnabled()) {
+                            L.d("[Countly] onActivityResumed, " + activity.getClass().getSimpleName());
                         }
                         for (ModuleBase module : modules) {
                             module.callbackOnActivityResumed(activity);
@@ -628,9 +676,8 @@ public class Countly {
 
                     @Override
                     public void onActivityPaused(Activity activity) {
-                        if (isLoggingEnabled()) {
-                            String actName = activity.getClass().getSimpleName();
-                            Log.d(Countly.TAG, "[Countly] onActivityPaused, " + actName);
+                        if (L.logEnabled()) {
+                            L.d("[Countly] onActivityPaused, " + activity.getClass().getSimpleName());
                         }
                         for (ModuleBase module : modules) {
                             module.callbackOnActivityPaused(activity);
@@ -639,9 +686,8 @@ public class Countly {
 
                     @Override
                     public void onActivityStopped(Activity activity) {
-                        if (isLoggingEnabled()) {
-                            String actName = activity.getClass().getSimpleName();
-                            Log.d(Countly.TAG, "[Countly] onActivityStopped, " + actName);
+                        if (L.logEnabled()) {
+                            L.d("[Countly] onActivityStopped, " + activity.getClass().getSimpleName());
                         }
                         for (ModuleBase module : modules) {
                             module.callbackOnActivityStopped(activity);
@@ -650,9 +696,8 @@ public class Countly {
 
                     @Override
                     public void onActivitySaveInstanceState(Activity activity, Bundle bundle) {
-                        if (isLoggingEnabled()) {
-                            String actName = activity.getClass().getSimpleName();
-                            Log.d(Countly.TAG, "[Countly] onActivitySaveInstanceState, " + actName);
+                        if (L.logEnabled()) {
+                            L.d("[Countly] onActivitySaveInstanceState, " + activity.getClass().getSimpleName());
                         }
                         for (ModuleBase module : modules) {
                             module.callbackOnActivitySaveInstanceState(activity);
@@ -661,9 +706,8 @@ public class Countly {
 
                     @Override
                     public void onActivityDestroyed(Activity activity) {
-                        if (isLoggingEnabled()) {
-                            String actName = activity.getClass().getSimpleName();
-                            Log.d(Countly.TAG, "[Countly] onActivityDestroyed, " + actName);
+                        if (L.logEnabled()) {
+                            L.d("[Countly] onActivityDestroyed, " + activity.getClass().getSimpleName());
                         }
                         for (ModuleBase module : modules) {
                             module.callbackOnActivityDestroyed(activity);
@@ -683,17 +727,18 @@ public class Countly {
                     }
                 });
  */
-
-                for (ModuleBase module : modules) {
-                    module.initFinished(config);
-                }
-
-                if (isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Init] Finished initialising SDK");
-                }
             }
+
+            L.i("[Init] About to call module 'initFinished'");
+
+            for (ModuleBase module : modules) {
+                module.initFinished(config);
+            }
+
+            L.i("[Init] Finished initialising SDK");
         } else {
             //if this is not the first time we are calling init
+            L.i("[Init] Getting in the 'else' block");
 
             // context is allowed to be changed on the second init call
             connectionQueue_.setContext(context_);
@@ -708,32 +753,27 @@ public class Countly {
      * @return true if Countly is ready to use
      */
     @SuppressWarnings("BooleanMethodIsAlwaysInverted")
-    public synchronized boolean isInitialized() {
-        return eventQueue_ != null;
+    public boolean isInitialized() {
+        return sdkIsInitialised;
     }
 
     /**
      * Immediately disables session &amp; event tracking and clears any stored session &amp; event data.
      * This API is useful if your app has a tracking opt-out switch, and you want to immediately
-     * disable tracking when a user opts out. The onStart/onStop/recordEvent methods will throw
-     * IllegalStateException after calling this until Countly is reinitialized by calling init
-     * again.
+     * disable tracking when a user opts out.
+     *
+     * This will destroy all stored data
      */
     public synchronized void halt() {
-        if (isLoggingEnabled()) {
-            Log.i(Countly.TAG, "Halting Countly!");
-        }
-        eventQueue_ = null;
+        L.i("Halting Countly!");
+        sdkIsInitialised = false;
+        L.SetListener(null);
 
         if (connectionQueue_ != null) {
-            final CountlyStore countlyStore = connectionQueue_.getCountlyStore();
             if (countlyStore != null) {
                 countlyStore.clear();
             }
             connectionQueue_.setContext(null);
-            connectionQueue_.setServerURL(null);
-            connectionQueue_.setAppKey(null);
-            connectionQueue_.setCountlyStore(null);
             connectionQueue_ = null;
         }
 
@@ -755,6 +795,8 @@ public class Countly {
         moduleDeviceId = null;
         moduleLocation = null;
         moduleFeedback = null;
+        moduleRequestQueue = null;
+        moduleConfiguration = null;
 
         COUNTLY_SDK_VERSION_STRING = DEFAULT_COUNTLY_SDK_VERSION_STRING;
         COUNTLY_SDK_NAME = DEFAULT_COUNTLY_SDK_NAME;
@@ -763,9 +805,7 @@ public class Countly {
     }
 
     synchronized void notifyDeviceIdChange() {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Notifying modules that device ID changed");
-        }
+        L.d("Notifying modules that device ID changed");
 
         for (ModuleBase module : modules) {
             module.deviceIdChanged();
@@ -777,21 +817,19 @@ public class Countly {
      * easy way to determine when an application instance starts and stops, you must call this
      * method from every one of your Activity's onStart methods for accurate application
      * session tracking.
-     *
-     * @throws IllegalStateException if Countly SDK has not been initialized
      */
     public synchronized void onStart(Activity activity) {
-        if (isLoggingEnabled()) {
+        if (L.logEnabled()) {
             String activityName = "NULL ACTIVITY PROVIDED";
             if (activity != null) {
                 activityName = activity.getClass().getSimpleName();
             }
-            Log.d(Countly.TAG, "Countly onStart called, name:[" + activityName + "], [" + activityCount_ + "] -> [" + (activityCount_ + 1) + "] activities now open");
+            L.d("Countly onStart called, name:[" + activityName + "], [" + activityCount_ + "] -> [" + (activityCount_ + 1) + "] activities now open");
         }
 
-        appLaunchDeepLink = false;
         if (!isInitialized()) {
-            throw new IllegalStateException("init must be called before onStart");
+            L.e("init must be called before onStart");
+            return;
         }
 
         ++activityCount_;
@@ -803,17 +841,7 @@ public class Countly {
             moduleSessions.beginSessionInternal();
         }
 
-        //check if there is an install referrer data
-        String referrer = ReferrerReceiver.getReferrer(context_);
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Checking referrer: " + referrer);
-        }
-        if (referrer != null) {
-            connectionQueue_.sendReferrerData(referrer);
-            ReferrerReceiver.deleteReferrer(context_);
-        }
-
-        CrashDetails.inForeground();
+        config_.deviceInfo.inForeground();
 
         for (ModuleBase module : modules) {
             module.onActivityStarted(activity);
@@ -827,20 +855,18 @@ public class Countly {
      * easy way to determine when an application instance starts and stops, you must call this
      * method from every one of your Activity's onStop methods for accurate application
      * session tracking.
-     *
-     * @throws IllegalStateException if Countly SDK has not been initialized, or if
      * unbalanced calls to onStart/onStop are detected
      */
     public synchronized void onStop() {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Countly onStop called, [" + activityCount_ + "] -> [" + (activityCount_ - 1) + "] activities now open");
-        }
+        L.d("Countly onStop called, [" + activityCount_ + "] -> [" + (activityCount_ - 1) + "] activities now open");
 
         if (!isInitialized()) {
-            throw new IllegalStateException("init must be called before onStop");
+            L.e("init must be called before onStop");
+            return;
         }
         if (activityCount_ == 0) {
-            throw new IllegalStateException("must call onStart before onStop");
+            L.e("must call onStart before onStop");
+            return;
         }
 
         --activityCount_;
@@ -851,19 +877,18 @@ public class Countly {
             moduleSessions.endSessionInternal(null);
         }
 
-        CrashDetails.inBackground();
+        config_.deviceInfo.inBackground();
 
         for (ModuleBase module : modules) {
-            module.onActivityStopped();
+            module.onActivityStopped(activityCount_);
         }
     }
 
     public synchronized void onConfigurationChanged(Configuration newConfig) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Calling [onConfigurationChanged]");
-        }
+        L.d("Calling [onConfigurationChanged]");
         if (!isInitialized()) {
-            throw new IllegalStateException("init must be called before onConfigurationChanged");
+            L.e("init must be called before onConfigurationChanged");
+            return;
         }
 
         for (ModuleBase module : modules) {
@@ -872,775 +897,11 @@ public class Countly {
     }
 
     /**
-     * DON'T USE THIS!!!!
-     */
-    public void onRegistrationId(String registrationId, CountlyMessagingMode mode) {
-        onRegistrationId(registrationId, mode, CountlyMessagingProvider.FCM);
-    }
-
-    /**
-     * DON'T USE THIS!!!!
-     */
-    public void onRegistrationId(String registrationId, CountlyMessagingMode mode, CountlyMessagingProvider provider) {
-        if (!getConsent(CountlyFeatureNames.push)) {
-            return;
-        }
-
-        connectionQueue_.tokenSession(registrationId, mode, provider);
-    }
-
-    /**
-     * Changes current device id type to the one specified in parameter. Closes current session and
-     * reopens new one with new id. Doesn't merge user profiles on the server
-     *
-     * @param type Device ID type to change to
-     * @param deviceId Optional device ID for a case when type = DEVELOPER_SPECIFIED
-     */
-    public void changeDeviceIdWithoutMerge(DeviceId.Type type, String deviceId) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Calling [changeDeviceIdWithoutMerge] with type and ID");
-        }
-
-        if (!isInitialized()) {
-            throw new IllegalStateException("init must be called before changeDeviceIdWithoutMerge");
-        }
-
-        moduleDeviceId.changeDeviceIdWithoutMerge(type, deviceId);
-    }
-
-    /**
-     * Changes current device id to the one specified in parameter. Merges user profile with new id
-     * (if any) with old profile.
-     *
-     * @param deviceId new device id
-     */
-    public void changeDeviceIdWithMerge(String deviceId) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Calling [changeDeviceIdWithMerge] only with ID");
-        }
-        if (!isInitialized()) {
-            throw new IllegalStateException("init must be called before changeDeviceIdWithMerge");
-        }
-
-        moduleDeviceId.changeDeviceIdWithMerge(deviceId);
-    }
-
-    /**
-     * Changes current device id type to the one specified in parameter. Closes current session and
-     * reopens new one with new id. Doesn't merge user profiles on the server
-     *
-     * @param type Device ID type to change to
-     * @param deviceId Optional device ID for a case when type = DEVELOPER_SPECIFIED
-     * @deprecated use 'changeDeviceIdWithoutMerge'
-     */
-    public void changeDeviceId(DeviceId.Type type, String deviceId) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Calling [changeDeviceId] with type and ID");
-        }
-
-        if (!isInitialized()) {
-            throw new IllegalStateException("init must be called before changeDeviceId");
-        }
-
-        moduleDeviceId.changeDeviceIdWithoutMerge(type, deviceId);
-    }
-
-    /**
-     * Changes current device id to the one specified in parameter. Merges user profile with new id
-     * (if any) with old profile.
-     *
-     * @param deviceId new device id
-     * @deprecated use 'changeDeviceIdWithMerge'
-     */
-    public void changeDeviceId(String deviceId) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Calling [changeDeviceId] only with ID");
-        }
-        if (!isInitialized()) {
-            throw new IllegalStateException("init must be called before changeDeviceId");
-        }
-
-        moduleDeviceId.changeDeviceIdWithMerge(deviceId);
-    }
-
-    /**
-     * Records a custom event with no segmentation values, a count of one and a sum of zero.
-     *
-     * @param key name of the custom event, required, must not be the empty string
-     * @throws IllegalStateException if Countly SDK has not been initialized
-     * @throws IllegalArgumentException if key is null or empty
-     * @deprecated record events through 'Countly.sharedInstance().events()'
-     */
-    public void recordEvent(final String key) {
-        recordEvent(key, null, 1, 0);
-    }
-
-    /**
-     * Records a custom event with no segmentation values, the specified count, and a sum of zero.
-     *
-     * @param key name of the custom event, required, must not be the empty string
-     * @param count count to associate with the event, should be more than zero
-     * @throws IllegalStateException if Countly SDK has not been initialized
-     * @throws IllegalArgumentException if key is null or empty
-     * @deprecated record events through 'Countly.sharedInstance().events()'
-     */
-    public void recordEvent(final String key, final int count) {
-        recordEvent(key, null, count, 0);
-    }
-
-    /**
-     * Records a custom event with no segmentation values, and the specified count and sum.
-     *
-     * @param key name of the custom event, required, must not be the empty string
-     * @param count count to associate with the event, should be more than zero
-     * @param sum sum to associate with the event
-     * @throws IllegalStateException if Countly SDK has not been initialized
-     * @throws IllegalArgumentException if key is null or empty
-     * @deprecated record events through 'Countly.sharedInstance().events()'
-     */
-    public void recordEvent(final String key, final int count, final double sum) {
-        recordEvent(key, null, count, sum);
-    }
-
-    /**
-     * Records a custom event with the specified segmentation values and count, and a sum of zero.
-     *
-     * @param key name of the custom event, required, must not be the empty string
-     * @param segmentation segmentation dictionary to associate with the event, can be null
-     * @param count count to associate with the event, should be more than zero
-     * @throws IllegalStateException if Countly SDK has not been initialized
-     * @throws IllegalArgumentException if key is null or empty
-     * @deprecated record events through 'Countly.sharedInstance().events()'
-     */
-    public void recordEvent(final String key, final Map<String, Object> segmentation, final int count) {
-        recordEvent(key, segmentation, count, 0);
-    }
-
-    /**
-     * Records a custom event with the specified values.
-     *
-     * @param key name of the custom event, required, must not be the empty string
-     * @param segmentation segmentation dictionary to associate with the event, can be null
-     * @param count count to associate with the event, should be more than zero
-     * @param sum sum to associate with the event
-     * @throws IllegalStateException if Countly SDK has not been initialized
-     * @throws IllegalArgumentException if key is null or empty, count is less than 1, or if
-     * segmentation contains null or empty keys or values
-     * @deprecated record events through 'Countly.sharedInstance().events()'
-     */
-    public synchronized void recordEvent(final String key, final Map<String, Object> segmentation, final int count, final double sum) {
-        recordEvent(key, segmentation, count, sum, 0);
-    }
-
-    /**
-     * Records a custom event with the specified values.
-     *
-     * @param key name of the custom event, required, must not be the empty string
-     * @param segmentation segmentation dictionary to associate with the event, can be null
-     * @param count count to associate with the event, should be more than zero
-     * @param sum sum to associate with the event
-     * @param dur duration of an event
-     * @throws IllegalStateException if Countly SDK has not been initialized
-     * @throws IllegalArgumentException if key is null or empty, count is less than 1, or if
-     * segmentation contains null or empty keys or values
-     * @deprecated record events through 'Countly.sharedInstance().events()'
-     */
-    public synchronized void recordEvent(final String key, final Map<String, Object> segmentation, final int count, final double sum, final double dur) {
-        recordEvent(key, segmentation, null, null, count, sum, dur);
-    }
-
-    /**
-     * Records a custom event with the specified values.
-     *
-     * @param key name of the custom event, required, must not be the empty string
-     * @param segmentation segmentation dictionary to associate with the event, can be null
-     * @param count count to associate with the event, should be more than zero
-     * @param sum sum to associate with the event
-     * @param dur duration of an event
-     * @throws IllegalStateException if Countly SDK has not been initialized
-     * @throws IllegalArgumentException if key is null or empty, count is less than 1, or if
-     * segmentation contains null or empty keys or values
-     * @deprecated record events through 'Countly.sharedInstance().events()'
-     */
-    public synchronized void recordEvent(final String key, final Map<String, Object> segmentation, final Map<String, Integer> segmentationInt, final Map<String, Double> segmentationDouble, final int count, final double sum,
-        final double dur) {
-        if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before recordEvent");
-        }
-
-        Map<String, Object> segmentationGroup = new HashMap<>();
-        if (segmentation != null) {
-            segmentationGroup.putAll(segmentation);
-        }
-
-        if (segmentationInt != null) {
-            segmentationGroup.putAll(segmentationInt);
-        }
-
-        if (segmentationDouble != null) {
-            segmentationGroup.putAll(segmentationDouble);
-        }
-
-        events().recordEvent(key, segmentationGroup, count, sum, dur);
-    }
-
-    /**
-     * Records a custom event with the specified values.
-     *
-     * @param key name of the custom event, required, must not be the empty string
-     * @param segmentation segmentation dictionary to associate with the event, can be null
-     * @param count count to associate with the event, should be more than zero
-     * @param sum sum to associate with the event
-     * @param dur duration of an event
-     * @param timestamp timestamp of an event
-     * @throws IllegalStateException if Countly SDK has not been initialized
-     * @throws IllegalArgumentException if key is null or empty, count is less than 1, or if
-     * segmentation contains null or empty keys or values
-     * @deprecated record events through 'Countly.sharedInstance().events()'
-     */
-    public synchronized void recordEvent(final String key, final Map<String, Object> segmentation, final int count, final double sum, final double dur, final long timestamp) {
-        recordEvent(key, segmentation, null, null, count, sum, dur, timestamp);
-    }
-
-    /**
-     * Records a custom event with the specified values.
-     *
-     * @param key name of the custom event, required, must not be the empty string
-     * @param segmentation segmentation dictionary to associate with the event, can be null
-     * @param count count to associate with the event, should be more than zero
-     * @param sum sum to associate with the event
-     * @param dur duration of an event
-     * @param timestamp timestam of an event
-     * @throws IllegalStateException if Countly SDK has not been initialized
-     * @throws IllegalArgumentException if key is null or empty, count is less than 1, or if
-     * segmentation contains null or empty keys or values
-     * @deprecated record events through 'Countly.sharedInstance().events()'
-     */
-    public synchronized void recordEvent(final String key, final Map<String, Object> segmentation, final Map<String, Integer> segmentationInt, final Map<String, Double> segmentationDouble, final int count, final double sum,
-            final double dur, final long timestamp) {
-        if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before recordEvent");
-        }
-
-        Map<String, Object> segmentationGroup = new HashMap<>();
-        if (segmentation != null) {
-            segmentationGroup.putAll(segmentation);
-        }
-
-        if (segmentationInt != null) {
-            segmentationGroup.putAll(segmentationInt);
-        }
-
-        if (segmentationDouble != null) {
-            segmentationGroup.putAll(segmentationDouble);
-        }
-
-        events().recordEvent(key, segmentationGroup, count, sum, dur, timestamp);
-    }
-
-    /**
-     * Enable or disable automatic view tracking
-     *
-     * @param enable boolean for the state of automatic view tracking
-     * @return Returns link to Countly for call chaining
-     * @deprecated use CountlyConfig during init to set this
-     */
-    public synchronized Countly setViewTracking(boolean enable) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Enabling automatic view tracking");
-        }
-        autoViewTracker = enable;
-        return this;
-    }
-
-    /**
-     * Check state of automatic view tracking
-     *
-     * @return boolean - true if enabled, false if disabled
-     * @deprecated use 'Countly.sharedInstance().views().isAutomaticViewTrackingEnabled()'
-     */
-    public synchronized boolean isViewTrackingEnabled() {
-        return autoViewTracker;
-    }
-
-    /**
-     * Record a view manually, without automatic tracking
-     * or track view that is not automatically tracked
-     * like fragment, Message box or transparent Activity
-     *
-     * @param viewName String - name of the view
-     * @return Returns link to Countly for call chaining
-     * @deprecated use 'Countly.sharedInstance().views().recordView()'
-     */
-    public synchronized Countly recordView(String viewName) {
-        if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before recordView");
-        }
-
-        return recordView(viewName, null);
-    }
-
-    /**
-     * Record a view manually, without automatic tracking
-     * or track view that is not automatically tracked
-     * like fragment, Message box or transparent Activity
-     *
-     * @param viewName String - name of the view
-     * @param viewSegmentation Map<String, Object> - segmentation that will be added to the view, set 'null' if none should be added
-     * @return Returns link to Countly for call chaining
-     * @deprecated use 'Countly.sharedInstance().views().recordView()'
-     */
-    public synchronized Countly recordView(String viewName, Map<String, Object> viewSegmentation) {
-        if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before recordView");
-        }
-
-        return moduleViews.recordViewInternal(viewName, viewSegmentation);
-    }
-
-    /**
-     * Disable sending of location data
-     *
-     * @return Returns link to Countly for call chaining
-     * @deprecated Use 'Countly.sharedInstance().location().disableLocation()'
-     */
-    public synchronized Countly disableLocation() {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Disabling location");
-        }
-        if (!isInitialized()) {
-            if (isLoggingEnabled()) {
-                Log.w(Countly.TAG, "The use of 'disableLocation' before init is deprecated, use CountlyConfig instead of this");
-            }
-        }
-
-        location().disableLocation();
-
-        return this;
-    }
-
-    /**
-     * Set location parameters. If they are set before begin_session, they will be sent as part of it.
-     * If they are set after, then they will be sent as a separate request.
-     * If this is called after disabling location, it will enable it.
-     *
-     * @param country_code ISO Country code for the user's country
-     * @param city Name of the user's city
-     * @param gpsCoordinates comma separate lat and lng values. For example, "56.42345,123.45325"
-     * @return Returns link to Countly for call chaining
-     * @deprecated Use 'Countly.sharedInstance().location().setLocation()'
-     */
-    public synchronized Countly setLocation(String country_code, String city, String gpsCoordinates, String ipAddress) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Setting location parameters, cc[" + country_code + "] cy[" + city + "] gps[" + gpsCoordinates + "] ip[" + ipAddress + "]");
-        }
-
-        if (!isInitialized()) {
-            if (isLoggingEnabled()) {
-                Log.w(Countly.TAG, "The use of 'setLocation' before init is deprecated, use CountlyConfig instead of this");
-            }
-        }
-
-        if (isInitialized()) {
-            location().setLocation(country_code, city, gpsCoordinates, ipAddress);
-        } else {
-            //use fallback
-            locationFallback = new String[] { country_code, city, gpsCoordinates, ipAddress };
-        }
-
-        return this;
-    }
-
-    /**
-     * Sets custom segments to be reported with crash reports
-     * In custom segments you can provide any string key values to segments crashes by
-     *
-     * @param segments Map&lt;String, String&gt; key segments and their values
-     * @return Returns link to Countly for call chaining
-     * @deprecated set this through CountlyConfig during init
-     */
-    public synchronized Countly setCustomCrashSegments(Map<String, String> segments) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Calling setCustomCrashSegments");
-        }
-
-        if (segments == null) {
-            return this;
-        }
-
-        Map<String, Object> segm = new HashMap<>();
-        segm.putAll(segments);
-
-        setCustomCrashSegmentsInternal(segm);
-
-        return this;
-    }
-
-    /**
-     * Sets custom segments to be reported with crash reports
-     * In custom segments you can provide any string key values to segments crashes by
-     *
-     * @param segments Map&lt;String, Object&gt; key segments and their values
-     * todo move to module after 'setCustomCrashSegments' is removed
-     */
-    synchronized void setCustomCrashSegmentsInternal(Map<String, Object> segments) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleCrash] Calling setCustomCrashSegmentsInternal");
-        }
-
-        if (!getConsent(Countly.CountlyFeatureNames.crashes)) {
-            return;
-        }
-
-        if (segments != null) {
-            Utils.removeKeysFromMap(segments, ModuleEvents.reservedSegmentationKeys);
-            Utils.removeUnsupportedDataTypes(segments);
-            CrashDetails.setCustomSegments(segments);
-        }
-    }
-
-    /**
-     * Add crash breadcrumb like log record to the log that will be send together with crash report
-     *
-     * @param record String a bread crumb for the crash report
-     * @return Returns link to Countly for call chaining
-     * @deprecated use crashes().addCrashBreadcrumb
-     */
-    public synchronized Countly addCrashBreadcrumb(String record) {
-        return crashes().addCrashBreadcrumb(record);
-    }
-
-    /**
-     * Log handled exception to report it to server as non fatal crash
-     *
-     * @param exception Exception to log
-     * @return Returns link to Countly for call chaining
-     * @deprecated use crashes().recordHandledException
-     */
-    public synchronized Countly recordHandledException(Exception exception) {
-        return moduleCrash.recordExceptionInternal(exception, true, null);
-    }
-
-    /**
-     * Log handled exception to report it to server as non fatal crash
-     *
-     * @param exception Throwable to log
-     * @return Returns link to Countly for call chaining
-     * @deprecated use crashes().recordHandledException
-     */
-    public synchronized Countly recordHandledException(Throwable exception) {
-        return moduleCrash.recordExceptionInternal(exception, true, null);
-    }
-
-    /**
-     * Log unhandled exception to report it to server as fatal crash
-     *
-     * @param exception Exception to log
-     * @return Returns link to Countly for call chaining
-     * @deprecated use crashes().recordUnhandledException
-     */
-    public synchronized Countly recordUnhandledException(Exception exception) {
-        return moduleCrash.recordExceptionInternal(exception, false, null);
-    }
-
-    /**
-     * Log unhandled exception to report it to server as fatal crash
-     *
-     * @param exception Throwable to log
-     * @return Returns link to Countly for call chaining
-     * @deprecated use crashes().recordUnhandledException
-     */
-    public synchronized Countly recordUnhandledException(Throwable exception) {
-        return moduleCrash.recordExceptionInternal(exception, false, null);
-    }
-
-    /**
-     * Enable crash reporting to send unhandled crash reports to server
-     *
-     * @return Returns link to Countly for call chaining
-     * @deprecated use CountlyConfig during init to set this
-     */
-    public synchronized Countly enableCrashReporting() {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Enabling unhandled crash reporting");
-        }
-        //get default handler
-        final Thread.UncaughtExceptionHandler oldHandler = Thread.getDefaultUncaughtExceptionHandler();
-
-        Thread.UncaughtExceptionHandler handler = new Thread.UncaughtExceptionHandler() {
-
-            @Override
-            public void uncaughtException(Thread t, Throwable e) {
-                if (isLoggingEnabled()) {
-                    Log.d(Countly.TAG, "Uncaught crash handler triggered");
-                }
-                if (getConsent(CountlyFeatureNames.crashes)) {
-
-                    StringWriter sw = new StringWriter();
-                    PrintWriter pw = new PrintWriter(sw);
-                    e.printStackTrace(pw);
-
-                    //add other threads
-                    if (moduleCrash.recordAllThreads) {
-                        moduleCrash.addAllThreadInformationToCrash(pw);
-                    }
-
-                    String exceptionString = sw.toString();
-
-                    //check if it passes the crash filter
-                    if (!moduleCrash.crashFilterCheck(exceptionString)) {
-                        Countly.sharedInstance().connectionQueue_.sendCrashReport(exceptionString, false, false, null);
-                    }
-                }
-
-                //if there was another handler before
-                if (oldHandler != null) {
-                    //notify it also
-                    oldHandler.uncaughtException(t, e);
-                }
-            }
-        };
-
-        Thread.setDefaultUncaughtExceptionHandler(handler);
-        return this;
-    }
-
-    /**
-     * Start timed event with a specified key
-     *
-     * @param key name of the custom event, required, must not be the empty string or null
-     * @return true if no event with this key existed before and event is started, false otherwise
-     * @deprecated use events().startEvent
-     */
-    public synchronized boolean startEvent(final String key) {
-        if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before recordEvent");
-        }
-
-        return events().startEvent(key);
-    }
-
-    /**
-     * End timed event with a specified key
-     *
-     * @param key name of the custom event, required, must not be the empty string or null
-     * @return true if event with this key has been previously started, false otherwise
-     * @deprecated use events().endEvent
-     */
-    public synchronized boolean endEvent(final String key) {
-        return endEvent(key, null, 1, 0);
-    }
-
-    /**
-     * End timed event with a specified key
-     *
-     * @param key name of the custom event, required, must not be the empty string
-     * @param segmentation segmentation dictionary to associate with the event, can be null
-     * @param count count to associate with the event, should be more than zero
-     * @param sum sum to associate with the event
-     * @return true if event with this key has been previously started, false otherwise
-     * @throws IllegalStateException if Countly SDK has not been initialized
-     * @throws IllegalArgumentException if key is null or empty, count is less than 1, or if
-     * segmentation contains null or empty keys or values
-     * @deprecated use events().endEvent
-     */
-    public synchronized boolean endEvent(final String key, final Map<String, String> segmentation, final int count, final double sum) {
-        return endEvent(key, segmentation, null, null, count, sum);
-    }
-
-    /**
-     * End timed event with a specified key
-     *
-     * @param key name of the custom event, required, must not be the empty string
-     * @param segmentation segmentation dictionary to associate with the event, can be null
-     * @param count count to associate with the event, should be more than zero
-     * @param sum sum to associate with the event
-     * @return true if event with this key has been previously started, false otherwise
-     * @throws IllegalStateException if Countly SDK has not been initialized
-     * @throws IllegalArgumentException if key is null or empty, count is less than 1, or if
-     * segmentation contains null or empty keys or values
-     * @deprecated use events().endEvent
-     */
-    public synchronized boolean endEvent(final String key, final Map<String, String> segmentation, final Map<String, Integer> segmentationInt, final Map<String, Double> segmentationDouble, final int count, final double sum) {
-        if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before recordEvent");
-        }
-
-        Map<String, Object> segmentationGroup = new HashMap<>();
-        if (segmentation != null) {
-            segmentationGroup.putAll(segmentation);
-        }
-
-        if (segmentationInt != null) {
-            segmentationGroup.putAll(segmentationInt);
-        }
-
-        if (segmentationDouble != null) {
-            segmentationGroup.putAll(segmentationDouble);
-        }
-
-        return events().endEvent(key, segmentationGroup, count, sum);
-    }
-
-    /**
-     * Disable periodic session time updates.
-     * By default, Countly will send a request to the server each 30 seconds with a small update
-     * containing session duration time. This method allows you to disable such behavior.
-     * Note that event updates will still be sent every 10 events or 30 seconds after event recording.
-     *
-     * @param disable whether or not to disable session time updates
-     * @return Countly instance for easy method chaining
-     * @deprecated set through countlyConfig
-     */
-    public synchronized Countly setDisableUpdateSessionRequests(final boolean disable) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Disabling periodic session time updates");
-        }
-        disableUpdateSessionRequests_ = disable;
-        return this;
-    }
-
-    /**
-     * Sets whether debug logging is turned on or off. Logging is disabled by default.
-     *
-     * @param enableLogging true to enable logging, false to disable logging
-     * @return Countly instance for easy method chaining
-     * @deprecated use CountlyConfig during init to set this
-     */
-    public synchronized Countly setLoggingEnabled(final boolean enableLogging) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Enabling logging");
-        }
-        enableLogging_ = enableLogging;
-        return this;
-    }
-
-    /**
-     * Check if logging has been enabled internally in the SDK
-     *
-     * @return true means "yes"
-     */
-    public synchronized boolean isLoggingEnabled() {
-        return enableLogging_;
-    }
-
-    /**
-     * @param salt
-     * @return
-     * @deprecated use CountlyConfig (setParameterTamperingProtectionSalt) during init to set this
-     */
-    public synchronized Countly enableParameterTamperingProtection(String salt) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Enabling tamper protection");
-        }
-
-        enableParameterTamperingProtectionInternal(salt);
-
-        return this;
-    }
-
-    /**
-     * Use by both the external call and config call
-     *
-     * @param salt
-     */
-    private synchronized void enableParameterTamperingProtectionInternal(String salt) {
-        ConnectionProcessor.salt = salt;
-    }
-
-    /**
-     * Returns if the countly sdk onStart function has been called at least once
-     *
-     * @return true - yes, it has, false - no it has not
-     */
-    public synchronized boolean hasBeenCalledOnStart() {
-        return calledAtLeastOnceOnStart;
-    }
-
-    /**
-     * @param size
-     * @return
-     * @deprecated use countly config to set this
-     */
-    public synchronized Countly setEventQueueSizeToSend(int size) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Setting event queue size: [" + size + "]");
-        }
-
-        if (size < 1) {
-            if (isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[setEventQueueSizeToSend] queue size can't be less than zero");
-            }
-            size = 1;
-        }
-
-        EVENT_QUEUE_SIZE_THRESHOLD = size;
-        return this;
-    }
-
-    public static void onCreate(Activity activity) {
-        Intent launchIntent = activity.getPackageManager().getLaunchIntentForPackage(activity.getPackageName());
-
-        if (sharedInstance().isLoggingEnabled()) {
-
-            String mainClassName = "[VALUE NULL]";
-            if (launchIntent != null && launchIntent.getComponent() != null) {
-                mainClassName = launchIntent.getComponent().getClassName();
-            }
-
-            Log.d(Countly.TAG, "Activity created: " + activity.getClass().getName() + " ( main is " + mainClassName + ")");
-        }
-
-        Intent intent = activity.getIntent();
-        if (intent != null) {
-            Uri data = intent.getData();
-            if (data != null) {
-                if (sharedInstance().isLoggingEnabled()) {
-                    Log.d(Countly.TAG, "Data in activity created intent: " + data + " (appLaunchDeepLink " + sharedInstance().appLaunchDeepLink + ") ");
-                }
-                if (sharedInstance().appLaunchDeepLink) {
-                    DeviceInfo.deepLink = data.toString();
-                }
-            }
-        }
-    }
-
-    /**
-     * Send events if any of them are stored
-     */
-    protected void sendEventsIfExist() {
-        if (eventQueue_.size() > 0) {
-            connectionQueue_.recordEvents(eventQueue_.events());
-        }
-    }
-
-    /**
-     * Submits all of the locally queued events to the server if there are more than 10 of them.
-     */
-    protected void sendEventsIfNeeded() {
-        if (eventQueue_.size() >= EVENT_QUEUE_SIZE_THRESHOLD) {
-            connectionQueue_.recordEvents(eventQueue_.events());
-        }
-    }
-
-    /**
-     * Immediately sends all stored events
-     */
-    protected void sendEventsForced() {
-        if (eventQueue_.size() > 0) {
-            //only send events if there is anything to send
-            connectionQueue_.recordEvents(eventQueue_.events());
-        }
-    }
-
-    /**
      * Called every 60 seconds to send a session heartbeat to the server. Does nothing if there
      * is not an active application session.
      */
     synchronized void onTimer() {
-        if (isLoggingEnabled()) {
-            Log.v(Countly.TAG, "[onTimer] Calling heartbeat, Activity count:[" + activityCount_ + "]");
-        }
+        L.v("[onTimer] Calling heartbeat, Activity count:[" + activityCount_ + "]");
 
         if (isInitialized()) {
             final boolean hasActiveSession = activityCount_ > 0;
@@ -1648,1181 +909,53 @@ public class Countly {
                 if (!moduleSessions.manualSessionControlEnabled) {
                     moduleSessions.updateSessionInternal();
                 }
-
-                if (eventQueue_.size() > 0) {
-                    connectionQueue_.recordEvents(eventQueue_.events());
-                }
             }
 
-            connectionQueue_.tick();
+            //on every timer tick we collect all events and attempt to send requests
+            moduleRequestQueue.sendEventsIfNeeded(true);
+            requestQueueProvider.tick();
         }
     }
 
     /**
-     * Allows public key pinning.
-     * Supply list of SSL certificates (base64-encoded strings between "-----BEGIN CERTIFICATE-----" and "-----END CERTIFICATE-----" without end-of-line)
-     * along with server URL starting with "https://". Countly will only accept connections to the server
-     * if public key of SSL certificate provided by the server matches one provided to this method or by {@link #enableCertificatePinning(List)}.
-     *
-     * @param certificates List of SSL public keys
-     * @return Countly instance
-     * @deprecated set this through CountlyConfig
+     * DON'T USE THIS!!!!
      */
-    public static Countly enablePublicKeyPinning(List<String> certificates) {
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.i(Countly.TAG, "Enabling public key pinning");
-        }
-        publicKeyPinCertificates = certificates;
-        return Countly.sharedInstance();
-    }
-
-    /**
-     * Allows certificate pinning.
-     * Supply list of SSL certificates (base64-encoded strings between "-----BEGIN CERTIFICATE-----" and "-----END CERTIFICATE-----" without end-of-line)
-     * along with server URL starting with "https://". Countly will only accept connections to the server
-     * if certificate provided by the server matches one provided to this method or by {@link #enablePublicKeyPinning(List)}.
-     *
-     * @param certificates List of SSL certificates
-     * @return Countly instance
-     * @deprecated set this through CountlyConfig
-     */
-    public static Countly enableCertificatePinning(List<String> certificates) {
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.i(Countly.TAG, "Enabling certificate pinning");
-        }
-        certificatePinCertificates = certificates;
-        return Countly.sharedInstance();
-    }
-
-    /**
-     * Shows the star rating dialog
-     *
-     * @param activity the activity that will own the dialog
-     * @param callback callback for the star rating dialog "rate" and "dismiss" events
-     * @deprecated call this trough 'Countly.sharedInstance().remoteConfig()'
-     */
-    public void showStarRating(Activity activity, final CountlyStarRating.RatingCallback callback) {
-        if (!isInitialized()) {
-            if (isLoggingEnabled()) {
-                Log.e(Countly.TAG, "Can't call this function before init has been called");
-                return;
-            }
-        }
-
-        if (callback == null) {
-            ratings().showStarRating(activity, null);
-        } else {
-            ratings().showStarRating(activity, new StarRatingCallback() {
-                @Override
-                public void onRate(int rating) {
-                    callback.onRate(rating);
-                }
-
-                @Override
-                public void onDismiss() {
-                    callback.onDismiss();
-                }
-            });
-        }
-    }
-
-    /**
-     * Set's the text's for the different fields in the star rating dialog. Set value null if for some field you want to keep the old value
-     *
-     * @param starRatingTextTitle dialog's title text
-     * @param starRatingTextMessage dialog's message text
-     * @param starRatingTextDismiss dialog's dismiss buttons text
-     * @deprecated use CountlyConfig during init to set this
-     */
-    public synchronized Countly setStarRatingDialogTexts(String starRatingTextTitle, String starRatingTextMessage, String starRatingTextDismiss) {
-        if (!isInitialized()) {
-            if (isLoggingEnabled()) {
-                Log.e(Countly.TAG, "Can't call this function before init has been called");
-                return this;
-            }
-        }
-
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Setting star rating texts");
-        }
-
-        moduleRatings.setStarRatingInitConfig(connectionQueue_.getCountlyStore(), -1, starRatingTextTitle, starRatingTextMessage, starRatingTextDismiss);
-
-        return this;
-    }
-
-    /**
-     * Set if the star rating should be shown automatically
-     *
-     * @param IsShownAutomatically set it true if you want to show the app star rating dialog automatically for each new version after the specified session amount
-     * @deprecated use CountlyConfig during init to set this
-     */
-    public synchronized Countly setIfStarRatingShownAutomatically(boolean IsShownAutomatically) {
-        if (!isInitialized()) {
-            if (isLoggingEnabled()) {
-                Log.e(Countly.TAG, "Can't call this function before init has been called");
-                return this;
-            }
-        }
-
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Setting to show star rating automatically: [" + IsShownAutomatically + "]");
-        }
-
-        moduleRatings.setShowDialogAutomatically(connectionQueue_.getCountlyStore(), IsShownAutomatically);
-
-        return this;
-    }
-
-    /**
-     * Set if the star rating is shown only once per app lifetime
-     *
-     * @param disableAsking set true if you want to disable asking the app rating for each new app version (show it only once per apps lifetime)
-     * @deprecated use CountlyConfig during init to set this
-     */
-    public synchronized Countly setStarRatingDisableAskingForEachAppVersion(boolean disableAsking) {
-        if (!isInitialized()) {
-            if (isLoggingEnabled()) {
-                Log.e(Countly.TAG, "Can't call this function before init has been called");
-                return this;
-            }
-        }
-
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Setting to disable showing of star rating for each app version:[" + disableAsking + "]");
-        }
-
-        moduleRatings.setStarRatingDisableAskingForEachAppVersion(connectionQueue_.getCountlyStore(), disableAsking);
-
-        return this;
-    }
-
-    /**
-     * Set after how many sessions the automatic star rating will be shown for each app version
-     *
-     * @param limit app session amount for the limit
-     * @return Returns link to Countly for call chaining
-     * @deprecated use CountlyConfig during init to set this
-     */
-    public synchronized Countly setAutomaticStarRatingSessionLimit(int limit) {
-        if (!isInitialized()) {
-            if (isLoggingEnabled()) {
-                Log.e(Countly.TAG, "Can't call this function before init has been called");
-                return this;
-            }
-        }
-
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Setting automatic star rating session limit: [" + limit + "]");
-        }
-        moduleRatings.setStarRatingInitConfig(connectionQueue_.getCountlyStore(), limit, null, null, null);
-
-        return this;
-    }
-
-    /**
-     * Returns the session limit set for automatic star rating
-     *
-     * @deprecated use 'Countly.sharedInstance().ratings().getAutomaticStarRatingSessionLimit()'
-     */
-    public int getAutomaticStarRatingSessionLimit() {
-        if (!isInitialized()) {
-            if (isLoggingEnabled()) {
-                Log.e(Countly.TAG, "Can't call this function before init has been called");
-                return -1;
-            }
-        }
-
-        int sessionLimit = ModuleRatings.getAutomaticStarRatingSessionLimitInternal(connectionQueue_.getCountlyStore());
-
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Getting automatic star rating session limit: [" + sessionLimit + "]");
-        }
-
-        return sessionLimit;
-    }
-
-    /**
-     * Returns how many sessions has star rating counted internally for the current apps version
-     *
-     * @deprecated use 'Countly.sharedInstance().ratings().getCurrentVersionsSessionCount()'
-     */
-    public int getStarRatingsCurrentVersionsSessionCount() {
-        if (!isInitialized()) {
-            if (isLoggingEnabled()) {
-                Log.e(Countly.TAG, "Can't call this function before init has been called");
-                return -1;
-            }
-        }
-
-        return ratings().getCurrentVersionsSessionCount();
-    }
-
-    /**
-     * Set the automatic star rating session count back to 0
-     *
-     * @deprecated use 'Countly.sharedInstance().ratings().getCurrentVersionsSessionCount()' to get achieve this
-     */
-    public void clearAutomaticStarRatingSessionCount() {
-        if (!isInitialized()) {
-            if (isLoggingEnabled()) {
-                Log.e(Countly.TAG, "Can't call this function before init has been called");
-                return;
-            }
-        }
-
-        ratings().clearAutomaticStarRatingSessionCount();
-    }
-
-    /**
-     * Set if the star rating dialog is cancellable
-     *
-     * @param isCancellable set this true if it should be cancellable
-     * @deprecated use CountlyConfig during init to set this
-     */
-    public synchronized Countly setIfStarRatingDialogIsCancellable(boolean isCancellable) {
-        if (!isInitialized()) {
-            if (isLoggingEnabled()) {
-                Log.e(Countly.TAG, "Can't call this function before init has been called");
-                return this;
-            }
-        }
-
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Setting if star rating is cancellable: [" + isCancellable + "]");
-        }
-
-        moduleRatings.setIfRatingDialogIsCancellableInternal(connectionQueue_.getCountlyStore(), isCancellable);
-
-        return this;
-    }
-
-    /**
-     * Set the override for forcing to use HTTP POST for all connections to the server
-     *
-     * @param isItForced the flag for the new status, set "true" if you want it to be forced
-     * @deprecated use CountlyConfig during init to set this
-     */
-    public synchronized Countly setHttpPostForced(boolean isItForced) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Setting if HTTP POST is forced: [" + isItForced + "]");
-        }
-
-        isHttpPostForced = isItForced;
-        return this;
-    }
-
-    /**
-     * Get the status of the override for HTTP POST
-     *
-     * @return return "true" if HTTP POST ir forced
-     */
-    public boolean isHttpPostForced() {
-        return isHttpPostForced;
-    }
-
-    private void checkIfDeviceIsAppCrawler() {
-        String deviceName = DeviceInfo.getDevice();
-
-        for (int a = 0; a < appCrawlerNames.size(); a++) {
-            if (deviceName.equals(appCrawlerNames.get(a))) {
-                deviceIsAppCrawler = true;
-                return;
-            }
-        }
-    }
-
-    /**
-     * Set if Countly SDK should ignore app crawlers
-     *
-     * @param shouldIgnore if crawlers should be ignored
-     * @deprecated use CountlyConfig to set this
-     */
-    public synchronized Countly setShouldIgnoreCrawlers(boolean shouldIgnore) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Setting if should ignore app crawlers: [" + shouldIgnore + "]");
-        }
-        shouldIgnoreCrawlers = shouldIgnore;
-        return this;
-    }
-
-    /**
-     * Add app crawler device name to the list of names that should be ignored
-     *
-     * @param crawlerName the name to be ignored
-     * @deprecated use CountlyConfig to set this
-     */
-    public void addAppCrawlerName(String crawlerName) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "Adding app crawler name: [" + crawlerName + "]");
-        }
-        if (crawlerName != null && !crawlerName.isEmpty()) {
-            appCrawlerNames.add(crawlerName);
-        }
-    }
-
-    /**
-     * Return if current device is detected as a app crawler
-     *
-     * @return returns if devices is detected as a app crawler
-     */
-    public boolean isDeviceAppCrawler() {
-        return deviceIsAppCrawler;
-    }
-
-    /**
-     * Return if the countly sdk should ignore app crawlers
-     */
-    public boolean ifShouldIgnoreCrawlers() {
-        if (!isInitialized()) {
-            throw new IllegalStateException("init must be called before ifShouldIgnoreCrawlers");
-        }
-        return shouldIgnoreCrawlers;
-    }
-
-    /**
-     * Returns the device id used by countly for this device
-     *
-     * @return device ID
-     */
-    public synchronized String getDeviceID() {
-        if (!isInitialized()) {
-            throw new IllegalStateException("init must be called before getDeviceID");
-        }
-
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Countly] Calling 'getDeviceID'");
-        }
-
-        return connectionQueue_.getDeviceId().getId();
-    }
-
-    /**
-     * Returns the type of the device ID used by countly for this device.
-     *
-     * @return device ID type
-     */
-    public synchronized DeviceId.Type getDeviceIDType() {
-        if (!isInitialized()) {
-            throw new IllegalStateException("init must be called before getDeviceID");
-        }
-
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Countly] Calling 'getDeviceIDType'");
-        }
-
-        return connectionQueue_.getDeviceId().getType();
-    }
-
-    /**
-     * @param shouldAddMetadata
-     * @return
-     * @deprecated use CountlyConfig during init to set this
-     */
-    public synchronized Countly setPushIntentAddMetadata(boolean shouldAddMetadata) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Countly] Setting if adding metadata to push intents: [" + shouldAddMetadata + "]");
-        }
-        addMetadataToPushIntents = shouldAddMetadata;
-        return this;
-    }
-
-    /**
-     * Set if automatic activity tracking should use short names
-     *
-     * @param shouldUseShortName set true if you want short names
-     * @deprecated use CountlyConfig during init to set this
-     */
-    public synchronized Countly setAutoTrackingUseShortName(boolean shouldUseShortName) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Countly] Setting if automatic view tracking should use short names: [" + shouldUseShortName + "]");
-        }
-        automaticTrackingShouldUseShortName = shouldUseShortName;
-        return this;
-    }
-
-    /**
-     * Set if attribution should be enabled
-     *
-     * @param shouldEnableAttribution set true if you want to enable it, set false if you want to disable it
-     * @deprecated use CountlyConfig to set this
-     */
-    public synchronized Countly setEnableAttribution(boolean shouldEnableAttribution) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Countly] Setting if attribution should be enabled");
-        }
-        isAttributionEnabled = shouldEnableAttribution;
-        return this;
-    }
-
-    /**
-     * @param shouldRequireConsent
-     * @return
-     * @deprecated use CountlyConfig during init to set this
-     */
-    public synchronized Countly setRequiresConsent(boolean shouldRequireConsent) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Countly] Setting if consent should be required, [" + shouldRequireConsent + "]");
-        }
-        requiresConsent = shouldRequireConsent;
-        return this;
-    }
-
-    /**
-     * Special things needed to be done during setting push consent
-     *
-     * @param consentValue The value of push consent
-     */
-    void doPushConsentSpecialAction(boolean consentValue) {
-        if (isLoggingEnabled()) {
-            Log.d(TAG, "[Countly] Doing push consent special action: [" + consentValue + "]");
-        }
-        connectionQueue_.getCountlyStore().setConsentPush(consentValue);
-    }
-
-    /**
-     * Actions needed to be done for the consent related location erasure
-     */
-    void doLocationConsentSpecialErasure() {
-        moduleLocation.resetLocationValues();
-        connectionQueue_.sendLocation(true, null, null, null, null);
-    }
-
-    /**
-     * Check if the given name is a valid feature name
-     *
-     * @param name the name of the feature to be tested if it is valid
-     * @return returns true if value is contained in feature name array
-     */
-    private boolean isValidFeatureName(String name) {
-        for (String fName : validFeatureNames) {
-            if (fName.equals(name)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * Prepare features into json format
-     *
-     * @param features the names of features that are about to be changed
-     * @param consentValue the value for the new consent
-     * @return provided consent changes in json format
-     */
-    private String formatConsentChanges(String[] features, boolean consentValue) {
-        StringBuilder preparedConsent = new StringBuilder();
-        preparedConsent.append("{");
-
-        for (int a = 0; a < features.length; a++) {
-            if (a != 0) {
-                preparedConsent.append(",");
-            }
-            preparedConsent.append('"');
-            preparedConsent.append(features[a]);
-            preparedConsent.append('"');
-            preparedConsent.append(':');
-            preparedConsent.append(consentValue);
-        }
-
-        preparedConsent.append("}");
-
-        return preparedConsent.toString();
-    }
-
-    /**
-     * Group multiple features into a feature group
-     *
-     * @param groupName name of the consent group
-     * @param features array of feature to be added to the consent group
-     * @return Returns link to Countly for call chaining
-     * @deprecated use 'Countly.sharedInstance().consent().createFeatureGroup'
-     */
-    public synchronized Countly createFeatureGroup(String groupName, String[] features) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Countly] Creating a feature group with the name: [" + groupName + "]");
-        }
-
-        if (isLoggingEnabled() && !isInitialized()) {
-            Log.w(Countly.TAG, "[Countly] Calling 'createFeatureGroup' before initialising the SDK is deprecated!");
-        }
-
-        groupedFeatures.put(groupName, features);
-        return this;
-    }
-
-    /**
-     * Set the consent of a feature group
-     *
-     * @param groupName name of the consent group
-     * @param isConsentGiven the value that should be set for this consent group
-     * @return Returns link to Countly for call chaining
-     * @deprecated use 'Countly.sharedInstance().consent().setConsent'
-     */
-    public synchronized Countly setConsentFeatureGroup(String groupName, boolean isConsentGiven) {
-        if (isLoggingEnabled()) {
-            Log.v(Countly.TAG, "[Countly] Setting consent for feature group: [" + groupName + "] with value: [" + isConsentGiven + "]");
-        }
-
-        if (isLoggingEnabled() && !isInitialized()) {
-            Log.w(Countly.TAG, "[Countly] Calling 'setConsentFeatureGroup' before initialising the SDK is deprecated!");
-        }
-
-        if (!groupedFeatures.containsKey(groupName)) {
-            if (isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[Countly] Trying to set consent for a unknown feature group: [" + groupName + "]");
-            }
-
-            return this;
-        }
-
-        setConsentInternal(groupedFeatures.get(groupName), isConsentGiven);
-
-        return this;
-    }
-
-    /**
-     * Set the consent of a feature
-     *
-     * @param featureNames feature names for which consent should be changed
-     * @param isConsentGiven the consent value that should be set
-     * @return Returns link to Countly for call chaining
-     * @deprecated use 'Countly.sharedInstance().consent().setConsent' or set consent through CountlyConfig
-     */
-    public synchronized Countly setConsent(String[] featureNames, boolean isConsentGiven) {
-        if (isLoggingEnabled() && !isInitialized()) {
-            Log.w(Countly.TAG, "[Countly] Calling 'setConsent' before initialising the SDK is deprecated!");
-        }
-
-        return setConsentInternal(featureNames, isConsentGiven);
-    }
-
-    Countly setConsentInternal(String[] featureNames, boolean isConsentGiven) {
-        final boolean isInit = isInitialized();//is the SDK initialized
-
-        if (!requiresConsent) {
-            //if consent is not required, ignore all calls to it
-            return this;
-        }
-
-        if (featureNames == null) {
-            if (isLoggingEnabled()) {
-                Log.w(Countly.TAG, "[Countly] Calling setConsent with null featureNames!");
-            }
-            return this;
-        }
-
-        boolean previousSessionsConsent = false;
-        if (featureConsentValues.containsKey(CountlyFeatureNames.sessions)) {
-            previousSessionsConsent = featureConsentValues.get(CountlyFeatureNames.sessions);
-        }
-
-        boolean previousLocationConsent = false;
-        if (featureConsentValues.containsKey(CountlyFeatureNames.location)) {
-            previousLocationConsent = featureConsentValues.get(CountlyFeatureNames.location);
-        }
-
-        boolean currentSessionConsent = previousSessionsConsent;
-
-        for (String featureName : featureNames) {
-            if (Countly.sharedInstance() != null && isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[Countly] Setting consent for feature: [" + featureName + "] with value: [" + isConsentGiven + "]");
-            }
-
-            if (!isValidFeatureName(featureName)) {
-                Log.d(Countly.TAG, "[Countly] Given feature: [" + featureName + "] is not a valid name, ignoring it");
-                continue;
-            }
-
-            featureConsentValues.put(featureName, isConsentGiven);
-
-            //special actions for each feature
-            switch (featureName) {
-                case CountlyFeatureNames.push:
-                    if (isInit) {
-                        //if the SDK is already initialized, do the special action now
-                        doPushConsentSpecialAction(isConsentGiven);
-                    } else {
-                        //do the special action later
-                        delayedPushConsent = isConsentGiven;
-                    }
-                    break;
-                case CountlyFeatureNames.sessions:
-                    currentSessionConsent = isConsentGiven;
-                    break;
-                case CountlyFeatureNames.location:
-                    if (previousLocationConsent && !isConsentGiven) {
-                        //if consent is about to be removed
-                        if (isInit) {
-                            doLocationConsentSpecialErasure();
-                        } else {
-                            delayedLocationErasure = true;
-                        }
-                    }
-                    break;
-                case CountlyFeatureNames.apm:
-                    if (!isConsentGiven) {
-                        //in case APM consent is removed, clear custom and network traces
-                        moduleAPM.clearNetworkTraces();
-                        moduleAPM.cancelAllTracesInternal();
-                    }
-            }
-        }
-
-        String formattedChanges = formatConsentChanges(featureNames, isConsentGiven);
-
-        if (isInit && (collectedConsentChanges.size() == 0)) {
-            //if countly is initialized and collected changes are already sent, send consent now
-            connectionQueue_.sendConsentChanges(formattedChanges);
-
-            context_.sendBroadcast(new Intent(CONSENT_BROADCAST));
-
-            //if consent has changed and it was set to true
-            if ((previousSessionsConsent != currentSessionConsent) && currentSessionConsent) {
-                //if consent was given, we need to begin the session
-                if (isBeginSessionSent) {
-                    //if the first timing for a beginSession call was missed, send it again
-                    if (!moduleSessions.manualSessionControlEnabled) {
-                        moduleSessions.beginSessionInternal();
-                    }
-                }
-            }
-
-            //if consent was changed and set to false
-            if ((previousSessionsConsent != currentSessionConsent) && !currentSessionConsent) {
-                if (!isBeginSessionSent) {
-                    //if session consent was removed and first begins session was not sent
-                    //that means that we might not have sent the initially given location information
-
-                    if (moduleLocation.anyValidLocation()) {
-                        moduleLocation.sendCurrentLocation();
-                    }
-                }
-            }
-        } else {
-            // if countly is not initialized, collect and send it after it is
-
-            collectedConsentChanges.add(formattedChanges);
-        }
-
-        return this;
-    }
-
-    /**
-     * Give the consent to a feature
-     *
-     * @param featureNames the names of features for which consent should be given
-     * @return Returns link to Countly for call chaining
-     * @deprecated use 'Countly.sharedInstance().consent().giveConsent(featureNames)' or set consent through CountlyConfig
-     */
-    public synchronized Countly giveConsent(String[] featureNames) {
-        if (isLoggingEnabled()) {
-            Log.i(Countly.TAG, "[Countly] Giving consent for features named: [" + Arrays.toString(featureNames) + "]");
-        }
-
-        if (isLoggingEnabled() && !isInitialized()) {
-            Log.w(Countly.TAG, "[Countly] Calling 'giveConsent' before initialising the SDK is deprecated!");
-        }
-
-        setConsentInternal(featureNames, true);
-
-        return this;
-    }
-
-    /**
-     * Remove the consent of a feature
-     *
-     * @param featureNames the names of features for which consent should be removed
-     * @return Returns link to Countly for call chaining
-     * @deprecated use 'Countly.sharedInstance().consent().removeConsent(featureNames)'
-     */
-    public synchronized Countly removeConsent(String[] featureNames) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Countly] Removing consent for features named: [" + Arrays.toString(featureNames) + "]");
-        }
-
-        if (isLoggingEnabled() && !isInitialized()) {
-            Log.w(Countly.TAG, "Calling 'removeConsent' before initialising the SDK is deprecated!");
-        }
-
-        setConsentInternal(featureNames, false);
-
-        return this;
-    }
-
-    /**
-     * Remove consent for all features
-     *
-     * @return Returns link to Countly for call chaining
-     * @deprecated use 'Countly.sharedInstance().consent().removeConsentAll()'
-     */
-    public synchronized Countly removeConsentAll() {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Countly] Removing consent for all features");
-        }
-
-        if (isLoggingEnabled() && !isInitialized()) {
-            Log.w(Countly.TAG, "Calling 'removeConsentAll' before initialising the SDK is deprecated!");
-        }
-
-        removeConsent(validFeatureNames);
-
-        return this;
-    }
-
-    /**
-     * Get the current consent state of a feature
-     *
-     * @param featureName the name of a feature for which consent should be checked
-     * @return the consent value
-     * @deprecated use 'Countly.sharedInstance().consent().getConsent(featureName)'
-     */
-    public synchronized boolean getConsent(String featureName) {
-        if (!requiresConsent) {
-            //return true silently
-            return true;
-        }
-
-        Boolean returnValue = featureConsentValues.get(featureName);
-
-        if (returnValue == null) {
-            returnValue = false;
-        }
-
-        if (isLoggingEnabled()) {
-            Log.v(Countly.TAG, "[Countly] Returning consent for feature named: [" + featureName + "] [" + returnValue + "]");
-        }
-
-        return returnValue;
-    }
-
-    /**
-     * Print the consent values of all features
-     *
-     * @return Returns link to Countly for call chaining
-     * @deprecated use 'Countly.sharedInstance().consent().checkAllConsent()'
-     */
-    public synchronized Countly checkAllConsent() {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Countly] Checking and printing consent for All features");
-        }
-
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Countly] Is consent required? [" + requiresConsent + "]");
-        }
-
-        //make sure push consent has been added to the feature map
-        getConsent(CountlyFeatureNames.push);
-
-        StringBuilder sb = new StringBuilder();
-
-        for (String key : featureConsentValues.keySet()) {
-            sb.append("Feature named [").append(key).append("], consent value: [").append(featureConsentValues.get(key)).append("]\n");
-        }
-
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, sb.toString());
-        }
-
-        return this;
-    }
-
-    /**
-     * Returns true if any consent has been given
-     *
-     * @return true - any consent has been given, false - no consent has been given
-     * todo move to module
-     */
-    protected boolean anyConsentGiven() {
-        if (!requiresConsent) {
-            //no consent required - all consent given
-            return true;
-        }
-
-        for (String key : featureConsentValues.keySet()) {
-            if (featureConsentValues.get(key)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * Show the rating dialog to the user
-     *
-     * @param widgetId ID that identifies this dialog
-     * @return
-     * @deprecated use 'Countly.sharedInstance().ratings().showFeedbackPopup'
-     */
-    public synchronized Countly showFeedbackPopup(final String widgetId, final String closeButtonText, final Activity activity, final CountlyStarRating.FeedbackRatingCallback feedbackCallback) {
-        if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before showFeedbackPopup");
-        }
-
-        if (feedbackCallback == null) {
-            ratings().showFeedbackPopup(widgetId, closeButtonText, activity, null);
-        } else {
-            ratings().showFeedbackPopup(widgetId, closeButtonText, activity, new FeedbackRatingCallback() {
-                @Override
-                public void callback(String error) {
-                    feedbackCallback.callback(error);
-                }
-            });
-        }
-
-        return this;
-    }
-
-    /**
-     * If enable, will automatically download newest remote config_ values on init.
-     *
-     * @param enabled set true for enabling it
-     * @param feedbackCallback callback called after the update was done
-     * @return
-     * @deprecated use CountlyConfig during init to set this
-     */
-    public synchronized Countly setRemoteConfigAutomaticDownload(boolean enabled, final RemoteConfig.RemoteConfigCallback feedbackCallback) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Countly] Setting if remote config Automatic download will be enabled, " + enabled);
-        }
-
-        remoteConfigAutomaticUpdateEnabled = enabled;
-
-        if (feedbackCallback != null) {
-            remoteConfigInitCallback = new RemoteConfigCallback() {
-                @Override
-                public void callback(String error) {
-                    feedbackCallback.callback(error);
-                }
-            };
-        }
-        return this;
-    }
-
-    /**
-     * Manually update remote config_ values
-     *
-     * @param providedCallback
-     * @deprecated use 'Countly.sharedInstance().remoteConfig().update(callback)'
-     */
-    public void remoteConfigUpdate(final RemoteConfig.RemoteConfigCallback providedCallback) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Countly] Manually calling to updateRemoteConfig");
-        }
-        if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before remoteConfigUpdate");
-        }
-
-        if (providedCallback == null) {
-            remoteConfig().update(null);
-        } else {
-            remoteConfig().update(new RemoteConfigCallback() {
-                @Override
-                public void callback(String error) {
-                    providedCallback.callback(error);
-                }
-            });
-        }
-    }
-
-    /**
-     * Manual remote config_ update call. Will only update the keys provided.
-     *
-     * @param keysToInclude
-     * @param providedCallback
-     * @deprecated use 'Countly.sharedInstance().remoteConfig().updateForKeysOnly(keys, callback)'
-     */
-    public void updateRemoteConfigForKeysOnly(String[] keysToInclude, final RemoteConfig.RemoteConfigCallback providedCallback) {
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Countly] Manually calling to updateRemoteConfig with include keys");
-        }
-        if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before updateRemoteConfigForKeysOnly");
-        }
-
-        if (providedCallback == null) {
-            remoteConfig().updateForKeysOnly(keysToInclude, null);
-        } else {
-            remoteConfig().updateForKeysOnly(keysToInclude, new RemoteConfigCallback() {
-                @Override
-                public void callback(String error) {
-                    providedCallback.callback(error);
-                }
-            });
-        }
-    }
-
-    /**
-     * Manual remote config_ update call. Will update all keys except the ones provided
-     *
-     * @param keysToExclude
-     * @param providedCallback
-     * @deprecated use 'Countly.sharedInstance().remoteConfig().updateExceptKeys(keys, callback)'
-     */
-    public void updateRemoteConfigExceptKeys(String[] keysToExclude, final RemoteConfig.RemoteConfigCallback providedCallback) {
-        if (isLoggingEnabled()) {
-            Log.i(Countly.TAG, "[Countly] Manually calling to updateRemoteConfig with exclude keys");
-        }
-        if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before updateRemoteConfigExceptKeys");
-        }
-
-        if (providedCallback == null) {
-            remoteConfig().updateExceptKeys(keysToExclude, null);
-        } else {
-            remoteConfig().updateExceptKeys(keysToExclude, new RemoteConfigCallback() {
-                @Override
-                public void callback(String error) {
-                    providedCallback.callback(error);
-                }
-            });
-        }
-    }
-
-    /**
-     * Get the stored value for the provided remote config_ key
-     *
-     * @param key
-     * @return
-     * @deprecated use 'Countly.sharedInstance().remoteConfig().getValueForKey(key)'
-     */
-    public Object getRemoteConfigValueForKey(String key) {
-        if (isLoggingEnabled()) {
-            Log.i(Countly.TAG, "[Countly] Calling remoteConfigValueForKey");
-        }
-        if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before remoteConfigValueForKey");
-        }
-
-        return remoteConfig().getValueForKey(key);
-    }
-
-    /**
-     * Clear all stored remote config_ values
-     *
-     * @deprecated use 'Countly.sharedInstance().remoteConfig().clearStoredValues();'
-     */
-    public void remoteConfigClearValues() {
-        if (isLoggingEnabled()) {
-            Log.i(Countly.TAG, "[Countly] Calling remoteConfigClearValues");
-        }
-        if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before remoteConfigClearValues");
-        }
-
-        remoteConfig().clearStoredValues();
-    }
-
-    /**
-     * Allows you to add custom header key/value pairs to each request
-     *
-     * @deprecated use CountlyConfig during init to set this
-     */
-    public void addCustomNetworkRequestHeaders(Map<String, String> headerValues) {
-        if (isLoggingEnabled()) {
-            Log.i(Countly.TAG, "[Countly] Calling addCustomNetworkRequestHeaders");
-        }
-        requestHeaderCustomValues = headerValues;
-        if (connectionQueue_ != null) {
-            connectionQueue_.setRequestHeaderCustomValues(requestHeaderCustomValues);
-        }
-    }
-
-    /**
-     * Deletes all stored requests to server.
-     * This includes events, crashes, views, sessions, etc
-     * Call only if you don't need that information
-     */
-    public void flushRequestQueues() {
-        if (isLoggingEnabled()) {
-            Log.i(Countly.TAG, "[Countly] Calling flushRequestQueues");
-        }
-
-        if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before flushRequestQueues");
-        }
-
-        CountlyStore store = connectionQueue_.getCountlyStore();
-
-        int count = 0;
-
-        while (true) {
-            final String[] storedEvents = store.connections();
-            if (storedEvents == null || storedEvents.length == 0) {
-                // currently no data to send, we are done for now
-                break;
-            }
-            //remove stored data
-            store.removeConnection(storedEvents[0]);
-            count++;
-        }
-
-        if (isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Countly] flushRequestQueues removed [" + count + "] requests");
-        }
-    }
-
-    /**
-     * Countly will attempt to fulfill all stored requests on demand
-     */
-    public void doStoredRequests() {
-        if (isLoggingEnabled()) {
-            Log.i(Countly.TAG, "[Countly] Calling doStoredRequests");
-        }
-
-        if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before doStoredRequests");
-        }
-
-        connectionQueue_.tick();
-    }
-
-    /**
-     * Go through the request queue and replace the appKey of all requests with the current appKey
-     */
-    synchronized public void requestQueueOverwriteAppKeys() {
-        if (isLoggingEnabled()) {
-            Log.i(Countly.TAG, "[Countly] Calling requestQueueOverwriteAppKeys");
-        }
-
-        if (!isInitialized()) {
-            if (isLoggingEnabled()) {
-                Log.e(Countly.TAG, "[Countly] Countly.sharedInstance().init must be called before requestQueueOverwriteAppKeys");
-            }
+    public void onRegistrationId(String registrationId, CountlyMessagingMode mode, CountlyMessagingProvider provider) {
+        //if this call is done by CountlyPush, it is assumed that the SDK is already initialised
+        if (!config_.consentProvider.getConsent(CountlyFeatureNames.push)) {
             return;
         }
 
-        List<String> filteredRequests = requestQueueReplaceWithAppKey(connectionQueue_.getCountlyStore().connections(), connectionQueue_.getAppKey());
-        if (filteredRequests != null) {
-            connectionQueue_.getCountlyStore().replaceConnectionsList(filteredRequests);
-            doStoredRequests();
-        }
+        connectionQueue_.tokenSession(registrationId, mode, provider);
+    }
+
+    void setLoggingEnabled(final boolean enableLogging) {
+        enableLogging_ = enableLogging;
+        L.d("Enabling logging");
     }
 
     /**
-     * Go through the request queue and delete all requests that don't have the current application key
-     */
-    synchronized public void requestQueueEraseAppKeysRequests() {
-        if (isLoggingEnabled()) {
-            Log.i(Countly.TAG, "[Countly] Calling requestQueueEraseAppKeysRequests");
-        }
-
-        if (!isInitialized()) {
-            if (isLoggingEnabled()) {
-                Log.e(Countly.TAG, "[Countly] Countly.sharedInstance().init must be called before requestQueueEraseAppKeysRequests");
-            }
-            return;
-        }
-
-        List<String> filteredRequests = requestQueueRemoveWithoutAppKey(connectionQueue_.getCountlyStore().connections(), connectionQueue_.getAppKey());
-        connectionQueue_.getCountlyStore().replaceConnectionsList(filteredRequests);
-        doStoredRequests();
-    }
-
-    synchronized List<String> requestQueueReplaceWithAppKey(String[] storedRequests, String targetAppKey) {
-        try {
-            List<String> filteredRequests = new ArrayList<>();
-
-            if (storedRequests == null || targetAppKey == null) {
-                //early abort
-                return filteredRequests;
-            }
-
-            String replacementPart = "app_key=" + UtilsNetworking.urlEncodeString(targetAppKey);
-
-            for (int a = 0; a < storedRequests.length; a++) {
-                if (storedRequests[a] == null) {
-                    continue;
-                }
-
-                boolean found = false;
-                String[] parts = storedRequests[a].split("&");
-
-                for (int b = 0; b < parts.length; b++) {
-                    if (parts[b].contains("app_key=")) {
-                        parts[b] = replacementPart;
-                        found = true;
-                        break;
-                    }
-                }
-
-                if (found) {
-                    //recombine and add
-                    StringBuilder stringBuilder = new StringBuilder(storedRequests[a].length());
-
-                    for (int c = 0; c < parts.length; c++) {
-                        if (c != 0) {
-                            stringBuilder.append("&");
-                        }
-                        stringBuilder.append(parts[c]);
-                    }
-                    filteredRequests.add(stringBuilder.toString());
-                } else {
-                    //pass through the old one
-                    filteredRequests.add(storedRequests[a]);
-                }
-            }
-
-            return filteredRequests;
-        } catch (Exception ex) {
-            //in case of failure, abort
-            if (isLoggingEnabled()) {
-                Log.e(Countly.TAG, "[Countly] Failed while overwriting appKeys, " + ex.toString());
-            }
-
-            return null;
-        }
-    }
-
-    synchronized List<String> requestQueueRemoveWithoutAppKey(String[] storedRequests, String targetAppKey) {
-        List<String> filteredRequests = new ArrayList<>();
-
-        if (storedRequests == null || targetAppKey == null) {
-            //early abort
-            return filteredRequests;
-        }
-
-        String searchablePart = "app_key=" + targetAppKey;
-
-        for (int a = 0; a < storedRequests.length; a++) {
-            if (storedRequests[a] == null) {
-                continue;
-            }
-
-            if (!storedRequests[a].contains(searchablePart)) {
-                if (isLoggingEnabled()) {
-                    Log.d(Countly.TAG, "[requestQueueEraseAppKeysRequests] Found a entry to remove: [" + storedRequests[a] + "]");
-                }
-            } else {
-                filteredRequests.add(storedRequests[a]);
-            }
-        }
-
-        return filteredRequests;
-    }
-
-    /**
-     * Go into temporary device ID mode
+     * Check if logging has been enabled internally in the SDK
      *
-     * @return
+     * @return true means "yes"
      */
-    public Countly enableTemporaryIdMode() {
-        if (isLoggingEnabled()) {
-            Log.i(Countly.TAG, "[Countly] Calling enableTemporaryIdMode");
-        }
+    public boolean isLoggingEnabled() {
+        return enableLogging_;
+    }
 
-        if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before enableTemporaryIdMode");
-        }
-
-        moduleDeviceId.changeDeviceIdWithoutMerge(DeviceId.Type.TEMPORARY_ID, DeviceId.temporaryCountlyDeviceId);
-
-        return this;
+    /**
+     * Returns if the countly sdk onStart function has been called at least once
+     *
+     * @return true - yes, it has, false - no it has not
+     */
+    public boolean hasBeenCalledOnStart() {
+        return calledAtLeastOnceOnStart;
     }
 
     public ModuleCrash.Crashes crashes() {
         if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before accessing crashes");
+            L.e("Countly.sharedInstance().init must be called before accessing crashes");
+            return null;
         }
 
         return moduleCrash.crashesInterface;
@@ -2830,7 +963,8 @@ public class Countly {
 
     public ModuleEvents.Events events() {
         if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before accessing events");
+            L.e("Countly.sharedInstance().init must be called before accessing events");
+            return null;
         }
 
         return moduleEvents.eventsInterface;
@@ -2838,7 +972,8 @@ public class Countly {
 
     public ModuleViews.Views views() {
         if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before accessing views");
+            L.e("Countly.sharedInstance().init must be called before accessing views");
+            return null;
         }
 
         return moduleViews.viewsInterface;
@@ -2846,7 +981,8 @@ public class Countly {
 
     public ModuleRatings.Ratings ratings() {
         if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before accessing ratings");
+            L.e("Countly.sharedInstance().init must be called before accessing ratings");
+            return null;
         }
 
         return moduleRatings.ratingsInterface;
@@ -2854,7 +990,8 @@ public class Countly {
 
     public ModuleSessions.Sessions sessions() {
         if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before accessing sessions");
+            L.e("Countly.sharedInstance().init must be called before accessing sessions");
+            return null;
         }
 
         return moduleSessions.sessionInterface;
@@ -2862,7 +999,8 @@ public class Countly {
 
     public ModuleRemoteConfig.RemoteConfig remoteConfig() {
         if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before accessing remote config");
+            L.e("Countly.sharedInstance().init must be called before accessing remote config");
+            return null;
         }
 
         return moduleRemoteConfig.remoteConfigInterface;
@@ -2870,7 +1008,8 @@ public class Countly {
 
     public ModuleAPM.Apm apm() {
         if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before accessing apm");
+            L.e("Countly.sharedInstance().init must be called before accessing apm");
+            return null;
         }
 
         return moduleAPM.apmInterface;
@@ -2878,7 +1017,8 @@ public class Countly {
 
     public ModuleConsent.Consent consent() {
         if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before accessing consent");
+            L.e("Countly.sharedInstance().init must be called before accessing consent");
+            return null;
         }
 
         return moduleConsent.consentInterface;
@@ -2886,7 +1026,8 @@ public class Countly {
 
     public ModuleLocation.Location location() {
         if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before accessing location");
+            L.e("Countly.sharedInstance().init must be called before accessing location");
+            return null;
         }
 
         return moduleLocation.locationInterface;
@@ -2894,14 +1035,50 @@ public class Countly {
 
     public ModuleFeedback.Feedback feedback() {
         if (!isInitialized()) {
-            throw new IllegalStateException("Countly.sharedInstance().init must be called before accessing feedback");
+            L.e("Countly.sharedInstance().init must be called before accessing feedback");
+            return null;
         }
 
         return moduleFeedback.feedbackInterface;
     }
 
+    public ModuleRequestQueue.RequestQueue requestQueue() {
+        if (!isInitialized()) {
+            L.e("Countly.sharedInstance().init must be called before accessing request queue");
+            return null;
+        }
+
+        return moduleRequestQueue.requestQueueInterface;
+    }
+
+    public ModuleAttribution.Attribution attribution() {
+        if (!isInitialized()) {
+            L.e("Countly.sharedInstance().init must be called before accessing attribution");
+            return null;
+        }
+
+        return moduleAttribution.attributionInterface;
+    }
+
+    public ModuleDeviceId.DeviceId deviceId() {
+        if (!isInitialized()) {
+            L.e("Countly.sharedInstance().init must be called before accessing deviceId");
+            return null;
+        }
+
+        return moduleDeviceId.deviceIdInterface;
+    }
+
+    public ModuleUserProfile.UserProfile userProfile() {
+        if (!isInitialized()) {
+            L.e("Countly.sharedInstance().init must be called before accessing user profile");
+            return null;
+        }
+
+        return moduleUserProfile.userProfileInterface;
+    }
+
     public static void applicationOnCreate() {
-        applicationStart = UtilsTime.currentTimestampMs();
     }
 
     // for unit testing
@@ -2909,20 +1086,8 @@ public class Countly {
         return connectionQueue_;
     }
 
-    void setConnectionQueue(final ConnectionQueue connectionQueue) {
-        connectionQueue_ = connectionQueue;
-    }
-
     ExecutorService getTimerService() {
         return timerService_;
-    }
-
-    EventQueue getEventQueue() {
-        return eventQueue_;
-    }
-
-    void setEventQueue(final EventQueue eventQueue) {
-        eventQueue_ = eventQueue;
     }
 
     long getPrevSessionDurationStartTime() {

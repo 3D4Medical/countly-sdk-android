@@ -22,7 +22,9 @@ THE SOFTWARE.
 package ly.count.android.sdk;
 
 import android.content.Context;
-import android.util.Log;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import java.time.OffsetDateTime;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -42,26 +44,36 @@ import javax.net.ssl.TrustManager;
  * NOTE: This class is only public to facilitate unit testing, because
  * of this bug in dexmaker: https://code.google.com/p/dexmaker/issues/detail?id=34
  */
-public class ConnectionQueue {
-    private CountlyStore store_;
+class ConnectionQueue implements RequestQueueProvider {
     private ExecutorService executor_;
-    private String appKey_;
     private Context context_;
-    private String serverURL_;
     private Future<?> connectionProcessorFuture_;
-    private DeviceId deviceId_;
+    private DeviceIdProvider deviceIdProvider_;
     private SSLContext sslContext_;
+    BaseInfoProvider baseInfoProvider;
 
     private Map<String, String> requestHeaderCustomValues;
     Map<String, String> metricOverride = null;
 
-    // Getters are for unit testing
-    String getAppKey() {
-        return appKey_;
+    protected ModuleLog L;
+    protected ConsentProvider consentProvider;//link to the consent module
+    protected ModuleRequestQueue moduleRequestQueue = null;//todo remove in the future
+    protected DeviceInfo deviceInfo = null;//todo ?remove in the future?
+    StorageProvider storageProvider;
+    ConfigurationProvider configProvider;
+
+    RequestInfoProvider requestInfoProvider;
+
+    void setBaseInfoProvider(BaseInfoProvider bip) {
+        baseInfoProvider = bip;
     }
 
-    void setAppKey(final String appKey) {
-        appKey_ = appKey;
+    void setStorageProvider(StorageProvider sp) {
+        storageProvider = sp;
+    }
+
+    StorageProvider getStorageProvider() {
+        return storageProvider;
     }
 
     Context getContext() {
@@ -72,13 +84,7 @@ public class ConnectionQueue {
         context_ = context;
     }
 
-    String getServerURL() {
-        return serverURL_;
-    }
-
-    void setServerURL(final String serverURL) {
-        serverURL_ = serverURL;
-
+    void setupSSLContext() {
         if (Countly.publicKeyPinCertificates == null && Countly.certificatePinCertificates == null) {
             sslContext_ = null;
         } else {
@@ -92,20 +98,8 @@ public class ConnectionQueue {
         }
     }
 
-    CountlyStore getCountlyStore() {
-        return store_;
-    }
-
-    void setCountlyStore(final CountlyStore countlyStore) {
-        store_ = countlyStore;
-    }
-
-    DeviceId getDeviceId() {
-        return deviceId_;
-    }
-
-    public void setDeviceId(DeviceId deviceId) {
-        this.deviceId_ = deviceId;
+    public void setDeviceId(DeviceIdProvider deviceIdProvider) {
+        this.deviceIdProvider_ = deviceIdProvider;
     }
 
     protected void setRequestHeaderCustomValues(Map<String, String> headerCustomValues) {
@@ -113,15 +107,15 @@ public class ConnectionQueue {
     }
 
     protected void setMetricOverride(Map<String, String> metricOverride) {
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            if(metricOverride != null) {
-                Log.d(Countly.TAG, "[Connection Queue] The following metric overrides are set:");
+        if (L.logEnabled()) {
+            if (metricOverride != null) {
+                L.d("[Connection Queue] The following metric overrides are set:");
 
                 for (String k : metricOverride.keySet()) {
-                    Log.d(Countly.TAG, "[Connection Queue] key[" + k + "] val[" + metricOverride.get(k) + "]");
+                    L.d("[Connection Queue] key[" + k + "] val[" + metricOverride.get(k) + "]");
                 }
             } else {
-                Log.d(Countly.TAG, "[Connection Queue] No metric override is provided");
+                L.d("[Connection Queue] No metric override is provided");
             }
         }
         this.metricOverride = metricOverride;
@@ -132,22 +126,39 @@ public class ConnectionQueue {
      *
      * @throws IllegalStateException if context, app key, store, or server URL have not been set
      */
-    void checkInternalState() {
+    boolean checkInternalState() {
         if (context_ == null) {
-            throw new IllegalStateException("context has not been set");
+            if (L != null) {
+                L.e("[Connection Queue] context has not been set");
+            }
+            return false;
         }
-        if (appKey_ == null || appKey_.length() == 0) {
-            throw new IllegalStateException("app key has not been set");
+        if (baseInfoProvider.getAppKey() == null || baseInfoProvider.getAppKey().length() == 0) {
+            if (L != null) {
+                L.e("[Connection Queue] app key has not been set");
+            }
+            return false;
         }
-        if (store_ == null) {
-            throw new IllegalStateException("countly store has not been set");
+        if (storageProvider == null) {
+            if (L != null) {
+                L.e("[Connection Queue] countly storage provider has not been set");
+            }
+            return false;
         }
-        if (serverURL_ == null || !UtilsNetworking.isValidURL(serverURL_)) {
-            throw new IllegalStateException("server URL is not valid");
+        if (baseInfoProvider.getServerURL() == null || !UtilsNetworking.isValidURL(baseInfoProvider.getServerURL())) {
+            if (L != null) {
+                L.e("[Connection Queue] server URL is not valid");
+            }
+            return false;
         }
-        if (Countly.publicKeyPinCertificates != null && !serverURL_.startsWith("https")) {
-            throw new IllegalStateException("server must start with https once you specified public keys");
+        if (Countly.publicKeyPinCertificates != null && !baseInfoProvider.getServerURL().startsWith("https")) {
+            if (L != null) {
+                L.e("[Connection Queue] server must start with https once you specified public keys");
+            }
+            return false;
         }
+
+        return true;
     }
 
     /**
@@ -155,19 +166,19 @@ public class ConnectionQueue {
      *
      * @throws IllegalStateException if context, app key, store, or server URL have not been set
      */
-    void beginSession(boolean locationDisabled, String locationCountryCode, String locationCity, String locationGpsCoordinates, String locationIpAddress) {
-        checkInternalState();
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Connection Queue] beginSession");
+    public void beginSession(boolean locationDisabled, @Nullable String locationCountryCode, @Nullable String locationCity, @Nullable String locationGpsCoordinates, @Nullable String locationIpAddress, @NonNull String preparedMetrics) {
+        if (!checkInternalState()) {
+            return;
         }
+        L.d("[Connection Queue] beginSession");
 
         boolean dataAvailable = false;//will only send data if there is something valuable to send
         String data = prepareCommonRequestData();
 
-        if (Countly.sharedInstance().consent().getConsent(Countly.CountlyFeatureNames.sessions)) {
+        if (consentProvider.getConsent(Countly.CountlyFeatureNames.sessions)) {
             //add session data if consent given
             data += "&begin_session=1"
-                + "&metrics=" + DeviceInfo.getMetrics(context_, metricOverride);//can be only sent with begin session
+                + "&metrics=" + preparedMetrics;//can be only sent with begin session
 
             String locationData = prepareLocationData(locationDisabled, locationCountryCode, locationCity, locationGpsCoordinates, locationIpAddress);
             if (!locationData.isEmpty()) {
@@ -177,23 +188,10 @@ public class ConnectionQueue {
             dataAvailable = true;
         }
 
-        if (Countly.sharedInstance().consent().getConsent(Countly.CountlyFeatureNames.attribution)) {
-            //add attribution data if consent given
-            if (Countly.sharedInstance().isAttributionEnabled) {
-                String cachedAdId = store_.getCachedAdvertisingId();
-
-                if (!cachedAdId.isEmpty()) {
-                    data += "&aid=" + UtilsNetworking.urlEncodeString("{\"adid\":\"" + cachedAdId + "\"}");
-
-                    dataAvailable = true;
-                }
-            }
-        }
-
         Countly.sharedInstance().isBeginSessionSent = true;
 
         if (dataAvailable) {
-            store_.addConnection(data);
+            addRequestToQueue(data, false);
             tick();
         }
     }
@@ -205,99 +203,74 @@ public class ConnectionQueue {
      * @param duration duration in seconds to extend the current app session, should be more than zero
      * @throws IllegalStateException if context, app key, store, or server URL have not been set
      */
-    void updateSession(final int duration) {
-        checkInternalState();
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Connection Queue] updateSession");
+    public void updateSession(final int duration) {
+        if (!checkInternalState()) {
+            return;
         }
+        L.d("[Connection Queue] updateSession");
 
         if (duration > 0) {
             boolean dataAvailable = false;//will only send data if there is something valuable to send
             String data = prepareCommonRequestData();
 
-            if (Countly.sharedInstance().consent().getConsent(Countly.CountlyFeatureNames.sessions)) {
+            if (consentProvider.getConsent(Countly.CountlyFeatureNames.sessions)) {
                 data += "&session_duration=" + duration;
                 dataAvailable = true;
             }
 
-            if (Countly.sharedInstance().consent().getConsent(Countly.CountlyFeatureNames.attribution)) {
-                if (Countly.sharedInstance().isAttributionEnabled) {
-                    String cachedAdId = store_.getCachedAdvertisingId();
-
-                    if (!cachedAdId.isEmpty()) {
-                        data += "&aid=" + UtilsNetworking.urlEncodeString("{\"adid\":\"" + cachedAdId + "\"}");
-                        dataAvailable = true;
-                    }
-                }
-            }
-
             if (dataAvailable) {
-                store_.addConnection(data);
+                addRequestToQueue(data, false);
                 tick();
             }
         }
     }
 
     public void changeDeviceId(String deviceId, final int duration) {
-        checkInternalState();
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Connection Queue] changeDeviceId");
-        }
-
-        if (!Countly.sharedInstance().anyConsentGiven()) {
-            if (Countly.sharedInstance().isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[Connection Queue] request ignored, consent not given");
-            }
-            //no consent set, aborting
+        if (!checkInternalState()) {
             return;
         }
+        L.d("[Connection Queue] changeDeviceId");
 
         String data = prepareCommonRequestData();
 
-        if (Countly.sharedInstance().consent().getConsent(Countly.CountlyFeatureNames.sessions)) {
+        if (consentProvider.getConsent(Countly.CountlyFeatureNames.sessions)) {
             data += "&session_duration=" + duration;
         }
 
         // !!!!! THIS SHOULD ALWAYS BE ADDED AS THE LAST FIELD, OTHERWISE MERGING BREAKS !!!!!
         data += "&device_id=" + UtilsNetworking.urlEncodeString(deviceId);
 
-        store_.addConnection(data);
+        addRequestToQueue(data, false);
         tick();
     }
 
     public void tokenSession(String token, Countly.CountlyMessagingMode mode, Countly.CountlyMessagingProvider provider) {
-        checkInternalState();
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Connection Queue] tokenSession");
+        if (!checkInternalState()) {
+            return;
         }
+        L.d("[Connection Queue] tokenSession");
 
-        if (!Countly.sharedInstance().consent().getConsent(Countly.CountlyFeatureNames.push)) {
-            if (Countly.sharedInstance().isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[Connection Queue] request ignored, consent not given");
-            }
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.push)) {
+            L.d("[Connection Queue] request ignored, 'push' consent not given");
             return;
         }
 
         final String data = prepareCommonRequestData()
             + "&token_session=1"
-            + "&android_token=" + token
+            + "&android_token=" + UtilsNetworking.urlEncodeString(token)
             + "&token_provider=" + provider
             + "&test_mode=" + (mode == Countly.CountlyMessagingMode.TEST ? 2 : 0)
-            + "&locale=" + DeviceInfo.getLocale();
+            + "&locale=" + UtilsNetworking.urlEncodeString(deviceInfo.mp.getLocale());
 
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Connection Queue] Waiting for 10 seconds before adding token request to queue");
-        }
+        L.d("[Connection Queue] Waiting for 10 seconds before adding token request to queue");
 
         // To ensure begin_session will be fully processed by the server before token_session
         final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
         worker.schedule(new Runnable() {
             @Override
             public void run() {
-                if (Countly.sharedInstance().isLoggingEnabled()) {
-                    Log.d(Countly.TAG, "[Connection Queue] Finished waiting 10 seconds adding token request");
-                }
-                store_.addConnection(data);
+                L.d("[Connection Queue] Finished waiting 10 seconds adding token request");
+                addRequestToQueue(data, false);
                 tick();
             }
         }, 10, TimeUnit.SECONDS);
@@ -310,20 +283,20 @@ public class ConnectionQueue {
      * @param duration duration in seconds to extend the current app session
      * @throws IllegalStateException if context, app key, store, or server URL have not been set
      */
-    void endSession(final int duration) {
+    public void endSession(final int duration) {
         endSession(duration, null);
     }
 
-    void endSession(final int duration, String deviceIdOverride) {
-        checkInternalState();
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Connection Queue] endSession");
+    public void endSession(final int duration, String deviceIdOverride) {
+        if (!checkInternalState()) {
+            return;
         }
+        L.d("[Connection Queue] endSession");
 
         boolean dataAvailable = false;//will only send data if there is something valuable to send
         String data = prepareCommonRequestData();
 
-        if (Countly.sharedInstance().consent().getConsent(Countly.CountlyFeatureNames.sessions)) {
+        if (consentProvider.getConsent(Countly.CountlyFeatureNames.sessions)) {
             data += "&end_session=1";
             if (duration > 0) {
                 data += "&session_duration=" + duration;
@@ -331,14 +304,14 @@ public class ConnectionQueue {
             dataAvailable = true;
         }
 
-        if (deviceIdOverride != null && Countly.sharedInstance().anyConsentGiven()) {
+        if (deviceIdOverride != null && consentProvider.anyConsentGiven()) {
             //if no consent is given, device ID override is not sent
             data += "&override_id=" + UtilsNetworking.urlEncodeString(deviceIdOverride);
             dataAvailable = true;
         }
 
         if (dataAvailable) {
-            store_.addConnection(data);
+            addRequestToQueue(data, false);
             tick();
         }
     }
@@ -346,17 +319,17 @@ public class ConnectionQueue {
     /**
      * Send user location
      */
-    void sendLocation(boolean locationDisabled, String locationCountryCode, String locationCity, String locationGpsCoordinates, String locationIpAddress) {
-        checkInternalState();
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Connection Queue] sendLocation");
+    public void sendLocation(boolean locationDisabled, String locationCountryCode, String locationCity, String locationGpsCoordinates, String locationIpAddress) {
+        if (!checkInternalState()) {
+            return;
         }
+        L.d("[Connection Queue] sendLocation");
 
         String data = prepareCommonRequestData();
 
         data += prepareLocationData(locationDisabled, locationCountryCode, locationCity, locationGpsCoordinates, locationIpAddress);
 
-        store_.addConnection(data);
+        addRequestToQueue(data, false);
 
         tick();
     }
@@ -366,56 +339,106 @@ public class ConnectionQueue {
      *
      * @throws java.lang.IllegalStateException if context, app key, store, or server URL have not been set
      */
-    void sendUserData() {
-        checkInternalState();
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Connection Queue] sendUserData");
+    public void sendUserData(String userdata) {
+        if (!checkInternalState()) {
+            return;
         }
+        L.d("[Connection Queue] sendUserData");
 
-        if (!Countly.sharedInstance().consent().getConsent(Countly.CountlyFeatureNames.users)) {
-            if (Countly.sharedInstance().isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[Connection Queue] request ignored, consent not given");
-            }
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.users)) {
+            L.d("[Connection Queue] request ignored, 'user' consent not given");
             return;
         }
 
-        String userdata = UserData.getDataForRequest();
-
-        if (!userdata.equals("")) {
-            String data = prepareCommonRequestData()
-                + userdata;
-            store_.addConnection(data);
-
-            tick();
+        if (userdata.equals("")) {
+            L.d("[Connection Queue] No user data to send, skipping");
+            return;
         }
+
+        moduleRequestQueue.sendEventsIfNeeded(true); // flush events before sending user details //todo this should be moved to the user profile modile after removing the static user profile implementation
+
+        String data = prepareCommonRequestData() + userdata;
+        addRequestToQueue(data, false);
+        tick();
     }
 
-    /**
-     * Attribute installation to Countly server.
-     *
-     * @param referrer query parameters
-     * @throws java.lang.IllegalStateException if context, app key, store, or server URL have not been set
-     */
-    void sendReferrerData(String referrer) {
-        checkInternalState();
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Connection Queue] checkInternalState");
+    public void sendIndirectAttribution(@NonNull String attributionObj) {
+        if (!checkInternalState()) {
+            return;
         }
+        L.d("[Connection Queue] sendIndirectAttribution");
 
-        if (!Countly.sharedInstance().consent().getConsent(Countly.CountlyFeatureNames.attribution)) {
-            if (Countly.sharedInstance().isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[Connection Queue] request ignored, consent not given");
-            }
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.attribution)) {
+            L.d("[Connection Queue] request ignored, 'attribution' consent not given");
             return;
         }
 
-        if (referrer != null) {
-            String data = prepareCommonRequestData()
-                + referrer;
-            store_.addConnection(data);
-
-            tick();
+        if (attributionObj.isEmpty()) {
+            L.e("[Connection Queue] provided attribution ID is not valid, aborting");
+            return;
         }
+
+        String param = "&aid=" + UtilsNetworking.urlEncodeString(attributionObj);
+
+        String data = prepareCommonRequestData() + param;
+        addRequestToQueue(data, false);
+
+        tick();
+    }
+
+    public void sendDirectAttributionTest(@NonNull String attributionData) {
+        if (!checkInternalState()) {
+            return;
+        }
+        L.d("[Connection Queue] sendDirectAttributionTest");
+
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.attribution)) {
+            L.d("[Connection Queue] request ignored, 'attribution' consent not given");
+            return;
+        }
+
+        if (attributionData.isEmpty()) {
+            L.w("[Connection Queue] sendDirectAttributionTest, attribution not sent, data is empty");
+            return;
+        }
+
+        String res = "&attribution_data=" + UtilsNetworking.urlEncodeString(attributionData);
+
+        String data = prepareCommonRequestData() + res;
+        addRequestToQueue(data, false);
+
+        tick();
+    }
+
+    public void sendDirectAttributionLegacy(@NonNull String campaignID, @Nullable String userID) {
+        if (!checkInternalState()) {
+            return;
+        }
+        L.d("[Connection Queue] sendDirectAttributionLegacy");
+
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.attribution)) {
+            L.d("[Connection Queue] request ignored, 'attribution' consent not given");
+            return;
+        }
+
+        String res = "";
+
+        if (!campaignID.isEmpty()) {
+            res += "&campaign_id=" + UtilsNetworking.urlEncodeString(campaignID);
+        }
+        if (userID != null && !userID.isEmpty()) {
+            res += "&campaign_user=" + UtilsNetworking.urlEncodeString(userID);
+        }
+
+        if (res.length() == 0) {
+            L.w("[Connection Queue] sendDirectAttributionLegacy, attribution not sent, both campaign ID and user ID are either null or empty");
+            return;
+        }
+
+        String data = prepareCommonRequestData() + res;
+        addRequestToQueue(data, false);
+
+        tick();
     }
 
     /**
@@ -423,29 +446,56 @@ public class ConnectionQueue {
      *
      * @throws IllegalStateException if context, app key, store, or server URL have not been set
      */
-    void sendCrashReport(String error, boolean nonfatal, boolean isNativeCrash, final Map<String, Object> customSegmentation) {
-        checkInternalState();
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Connection Queue] sendCrashReport");
+    public void sendCrashReport(@NonNull final String crashData, final boolean nonFatalCrash) {
+        if (!checkInternalState()) {
+            return;
         }
+        L.d("[Connection Queue] sendCrashReport");
 
-        if (!Countly.sharedInstance().consent().getConsent(Countly.CountlyFeatureNames.crashes)) {
-            if (Countly.sharedInstance().isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[Connection Queue] request ignored, consent not given");
-            }
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.crashes)) {
+            L.d("[Connection Queue] request ignored, 'crashes' consent not given");
             return;
         }
 
-        //limit the size of the crash report to 20k characters
-        if (!isNativeCrash) {
-            error = error.substring(0, Math.min(20000, error.length()));
+        final String data = prepareCommonRequestData()
+            + "&crash=" + UtilsNetworking.urlEncodeString(crashData);
+
+        //in case of a fatal crash, write it in sync to shared preferences
+        addRequestToQueue(data, !nonFatalCrash);
+
+        tick();
+    }
+
+    /**
+     * Send a direct request to server
+     * We have encoded each key and value as http url encoded.
+     * You need to check the required consents by yourself before this call, we are just checking that if any consent is given.
+     *
+     * @param requestData key value pair for direct request
+     */
+    public void sendDirectRequest(@NonNull final Map<String, String> requestData) {
+        if (!checkInternalState()) {
+            return;
+        }
+        L.d("[Connection Queue] sendDirectRequest");
+
+        if (!consentProvider.anyConsentGiven()) {
+            L.d("[Connection Queue] request ignored, no consent given");
+            return;
         }
 
-        final String data = prepareCommonRequestData()
-            + "&crash=" + UtilsNetworking.urlEncodeString(CrashDetails.getCrashData(context_, error, nonfatal, isNativeCrash, customSegmentation));
+        StringBuilder data = new StringBuilder(prepareCommonRequestData());
+        for (Map.Entry<String, String> entry : requestData.entrySet()) {
+            if (data.length() > 0) {
+                data.append("&");
+            }
+            data.append(String.format("%s=%s",
+                UtilsNetworking.urlEncodeString(entry.getKey()),
+                UtilsNetworking.urlEncodeString(entry.getValue())
+            ));
+        }
 
-        store_.addConnection(data);
-
+        addRequestToQueue(data.toString(), false);
         tick();
     }
 
@@ -455,11 +505,11 @@ public class ConnectionQueue {
      * @param events URL-encoded JSON string of event data
      * @throws IllegalStateException if context, app key, store, or server URL have not been set
      */
-    void recordEvents(final String events) {
-        checkInternalState();
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Connection Queue] sendConsentChanges");
+    public void recordEvents(final String events) {
+        if (!checkInternalState()) {
+            return;
         }
+        L.d("[Connection Queue] sendConsentChanges");
 
         ////////////////////////////////////////////////////
         ///CONSENT FOR EVENTS IS CHECKED ON EVENT CREATION//
@@ -468,35 +518,33 @@ public class ConnectionQueue {
         final String data = prepareCommonRequestData()
             + "&events=" + events;
 
-        store_.addConnection(data);
+        addRequestToQueue(data, false);
         tick();
     }
 
-    void sendConsentChanges(String formattedConsentChanges) {
-        checkInternalState();
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Connection Queue] sendConsentChanges");
+    public void sendConsentChanges(String formattedConsentChanges) {
+        if (!checkInternalState()) {
+            return;
         }
+        L.d("[Connection Queue] sendConsentChanges");
 
         final String data = prepareCommonRequestData()
             + "&consent=" + UtilsNetworking.urlEncodeString(formattedConsentChanges);
 
-        store_.addConnection(data);
+        addRequestToQueue(data, false);
 
         tick();
     }
 
-    void sendAPMCustomTrace(String key, Long durationMs, Long startMs, Long endMs, String customMetrics) {
-        checkInternalState();
-
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Connection Queue] sendAPMCustomTrace");
+    public void sendAPMCustomTrace(String key, Long durationMs, Long startMs, Long endMs, String customMetrics) {
+        if (!checkInternalState()) {
+            return;
         }
 
-        if (!Countly.sharedInstance().consent().getConsent(Countly.CountlyFeatureNames.apm)) {
-            if (Countly.sharedInstance().isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[Connection Queue] request ignored, consent not given");
-            }
+        L.d("[Connection Queue] sendAPMCustomTrace");
+
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.apm)) {
+            L.d("[Connection Queue] request ignored, 'apm' consent not given");
             return;
         }
 
@@ -510,22 +558,20 @@ public class ConnectionQueue {
             + "&count=1"
             + "&apm=" + UtilsNetworking.urlEncodeString(apmData);
 
-        store_.addConnection(data);
+        addRequestToQueue(data, false);
 
         tick();
     }
 
-    void sendAPMNetworkTrace(String networkTraceKey, Long responseTimeMs, int responseCode, int requestPayloadSize, int responsePayloadSize, Long startMs, Long endMs) {
-        checkInternalState();
-
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Connection Queue] sendAPMNetworkTrace");
+    public void sendAPMNetworkTrace(String networkTraceKey, Long responseTimeMs, int responseCode, int requestPayloadSize, int responsePayloadSize, Long startMs, Long endMs) {
+        if (!checkInternalState()) {
+            return;
         }
 
-        if (!Countly.sharedInstance().consent().getConsent(Countly.CountlyFeatureNames.apm)) {
-            if (Countly.sharedInstance().isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[Connection Queue] request ignored, consent not given");
-            }
+        L.d("[Connection Queue] sendAPMNetworkTrace");
+
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.apm)) {
+            L.d("[Connection Queue] request ignored, 'apm' consent not given");
             return;
         }
 
@@ -540,22 +586,20 @@ public class ConnectionQueue {
             + "&count=1"
             + "&apm=" + UtilsNetworking.urlEncodeString(apmData);
 
-        store_.addConnection(data);
+        addRequestToQueue(data, false);
 
         tick();
     }
 
-    void sendAPMAppStart(long durationMs, Long startMs, Long endMs) {
-        checkInternalState();
-
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Connection Queue] sendAPMAppStart");
+    public void sendAPMAppStart(long durationMs, Long startMs, Long endMs) {
+        if (!checkInternalState()) {
+            return;
         }
 
-        if (!Countly.sharedInstance().consent().getConsent(Countly.CountlyFeatureNames.apm)) {
-            if (Countly.sharedInstance().isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[Connection Queue] request ignored, consent not given");
-            }
+        L.d("[Connection Queue] sendAPMAppStart");
+
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.apm)) {
+            L.d("[Connection Queue] request ignored, consent not given");
             return;
         }
         //https://abc.count.ly/i?app_key=xyz&device_id=pts911&apm={"type":"device","name":"app_start","apm_metrics":{"duration": 15000}, "stz": 1584698900, "etz": 1584699900}
@@ -567,22 +611,20 @@ public class ConnectionQueue {
             + "&count=1"
             + "&apm=" + UtilsNetworking.urlEncodeString(apmData);
 
-        store_.addConnection(data);
+        addRequestToQueue(data, false);
 
         tick();
     }
 
-    void sendAPMScreenTime(boolean recordForegroundTime, long durationMs, Long startMs, Long endMs) {
-        checkInternalState();
-
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[Connection Queue] sendAPMScreenTime, recording foreground time: [" + recordForegroundTime + "]");
+    public void sendAPMScreenTime(boolean recordForegroundTime, long durationMs, Long startMs, Long endMs) {
+        if (!checkInternalState()) {
+            return;
         }
 
-        if (!Countly.sharedInstance().consent().getConsent(Countly.CountlyFeatureNames.apm)) {
-            if (Countly.sharedInstance().isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[Connection Queue] request ignored, consent not given");
-            }
+        L.d("[Connection Queue] sendAPMScreenTime, recording foreground time: [" + recordForegroundTime + "]");
+
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.apm)) {
+            L.d("[Connection Queue] request ignored, 'apm' consent not given");
             return;
         }
 
@@ -594,7 +636,7 @@ public class ConnectionQueue {
             + "&count=1"
             + "&apm=" + UtilsNetworking.urlEncodeString(apmData);
 
-        store_.addConnection(data);
+        addRequestToQueue(data, false);
 
         tick();
     }
@@ -602,11 +644,20 @@ public class ConnectionQueue {
     String prepareCommonRequestData() {
         UtilsTime.Instant instant = UtilsTime.getCurrentInstant();
 
-        return "app_key=" + UtilsNetworking.urlEncodeString(appKey_)
+        return "app_key=" + UtilsNetworking.urlEncodeString(baseInfoProvider.getAppKey())
             + "&timestamp=" + instant.timestampMs
             + "&hour=" + instant.hour
             + "&dow=" + instant.dow
-            + "&tz=" + DeviceInfo.getTimezoneOffset()
+            + "&tz=" + deviceInfo.mp.getTimezoneOffset()
+            + "&sdk_version=" + Countly.sharedInstance().COUNTLY_SDK_VERSION_STRING
+            + "&sdk_name=" + Countly.sharedInstance().COUNTLY_SDK_NAME;
+    }
+
+    String prepareCommonRequestDataShort() {
+        UtilsTime.Instant instant = UtilsTime.getCurrentInstant();
+
+        return "app_key=" + UtilsNetworking.urlEncodeString(baseInfoProvider.getAppKey())
+            + "&timestamp=" + instant.timestampMs
             + "&sdk_version=" + Countly.sharedInstance().COUNTLY_SDK_VERSION_STRING
             + "&sdk_name=" + Countly.sharedInstance().COUNTLY_SDK_NAME;
     }
@@ -614,7 +665,7 @@ public class ConnectionQueue {
     private String prepareLocationData(boolean locationDisabled, String locationCountryCode, String locationCity, String locationGpsCoordinates, String locationIpAddress) {
         String data = "";
 
-        if (locationDisabled || !Countly.sharedInstance().consent().getConsent(Countly.CountlyFeatureNames.location)) {
+        if (locationDisabled || !consentProvider.getConsent(Countly.CountlyFeatureNames.location)) {
             //if location is disabled or consent not given, send empty location info
             //this way it is cleared server side and geoip is not used
             //do this only if allowed
@@ -642,14 +693,14 @@ public class ConnectionQueue {
         return data;
     }
 
-    String prepareRemoteConfigRequest(String keysInclude, String keysExclude) {
+    public String prepareRemoteConfigRequestLegacy(@Nullable String keysInclude, @Nullable String keysExclude, @NonNull String preparedMetrics) {
         String data = prepareCommonRequestData()
             + "&method=fetch_remote_config"
-            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceId_.getId());
+            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId());
 
-        if (Countly.sharedInstance().consent().getConsent(Countly.CountlyFeatureNames.sessions)) {
+        if (consentProvider.getConsent(Countly.CountlyFeatureNames.sessions)) {
             //add session data if consent given
-            data += "&metrics=" + DeviceInfo.getMetrics(context_, metricOverride);
+            data += "&metrics=" + preparedMetrics;
         }
 
         //add key filters
@@ -662,18 +713,90 @@ public class ConnectionQueue {
         return data;
     }
 
-    String prepareRatingWidgetRequest(String widgetId) {
+    public String prepareRemoteConfigRequest(@Nullable String keysInclude, @Nullable String keysExclude, @NonNull String preparedMetrics) {
         String data = prepareCommonRequestData()
-            + "&widget_id=" + UtilsNetworking.urlEncodeString(widgetId)
-            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceId_.getId());
+            + "&method=rc"
+            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId());
+
+        if (consentProvider.getConsent(Countly.CountlyFeatureNames.sessions)) {
+            //add session data if consent given
+            data += "&metrics=" + preparedMetrics;
+        }
+
+        //add key filters
+        if (keysInclude != null) {
+            data += "&keys=" + UtilsNetworking.urlEncodeString(keysInclude);
+        } else if (keysExclude != null) {
+            data += "&omit_keys=" + UtilsNetworking.urlEncodeString(keysExclude);
+        }
+
         return data;
     }
 
-    String prepareFeedbackListRequest() {
+    public String prepareEnrollmentParameters(@NonNull String[] keys) {
+        String data = "method=ab"
+            + "&keys=" + UtilsNetworking.encodedArrayBuilder(keys)
+            + "&app_key=" + UtilsNetworking.urlEncodeString(baseInfoProvider.getAppKey())
+            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId());
+        return data;
+    }
+
+    public String prepareRemovalParameters(@NonNull String[] keys) {
+        String data = "method=ab_opt_out"
+            + "&app_key=" + UtilsNetworking.urlEncodeString(baseInfoProvider.getAppKey())
+            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId());
+
+        if (keys.length > 0) {
+            data += "&keys=" + UtilsNetworking.encodedArrayBuilder(keys);
+        }
+
+        return data;
+    }
+
+    /**
+     * To fetch all variants from the server. Something like this should be formed: method=ab_fetch_variants&app_key="APP_KEY"&device_id=DEVICE_ID
+     * API end point for this is /i/sdk
+     *
+     * @return
+     */
+    public String prepareFetchAllVariants() {
+        String data = "method=ab_fetch_variants"
+            + "&app_key=" + UtilsNetworking.urlEncodeString(baseInfoProvider.getAppKey())
+            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId());
+
+        return data;
+    }
+
+    public String prepareEnrollVariant(String key, String variant) {
+        String data = "method=ab_enroll_variant"
+            + "&app_key=" + UtilsNetworking.urlEncodeString(baseInfoProvider.getAppKey())
+            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId())
+            + "&key=" + UtilsNetworking.urlEncodeString(key)
+            + "&variant=" + UtilsNetworking.urlEncodeString(variant);
+
+        return data;
+    }
+
+    public String prepareRatingWidgetRequest(String widgetId) {
+        String data = prepareCommonRequestData()
+            + "&widget_id=" + UtilsNetworking.urlEncodeString(widgetId)
+            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId());
+        return data;
+    }
+
+    public String prepareFeedbackListRequest() {
         String data = prepareCommonRequestData()
             + "&method=feedback"
-            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceId_.getId());
+            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId());
 
+        return data;
+    }
+
+    @Override
+    public String prepareServerConfigRequest() {
+        String data = prepareCommonRequestDataShort()
+            + "&method=sc"
+            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId());
         return data;
     }
 
@@ -691,25 +814,30 @@ public class ConnectionQueue {
      * process the local connection queue data.
      * Does nothing if there is connection queue data or if a ConnectionProcessor
      * is already running.
+     *
+     * Should only be called if SDK is initialized
      */
-    void tick() {
-        if (Countly.sharedInstance().isLoggingEnabled()) {
-            Log.v(Countly.TAG, "[Connection Queue] tick, Not empty:[" + !store_.isEmptyConnections() + "], Has processor:[" + (connectionProcessorFuture_ == null) + "], Done or null:[" + (connectionProcessorFuture_ == null
-                || connectionProcessorFuture_.isDone()) + "]");
+    public void tick() {
+        L.v("[Connection Queue] tick, Not empty:[" + !isRequestQueueEmpty() + "], Has processor:[" + (connectionProcessorFuture_ == null) + "], Done or null:[" + (connectionProcessorFuture_ == null
+            || connectionProcessorFuture_.isDone()) + "]");
+
+        if (!Countly.sharedInstance().isInitialized()) {
+            //attempting to tick when the SDK is not initialized
+            return;
         }
 
-        if (!store_.isEmptyConnections() && (connectionProcessorFuture_ == null || connectionProcessorFuture_.isDone())) {
+        if (!isRequestQueueEmpty() && (connectionProcessorFuture_ == null || connectionProcessorFuture_.isDone())) {
             ensureExecutor();
             connectionProcessorFuture_ = executor_.submit(createConnectionProcessor());
         }
     }
 
     public ConnectionProcessor createConnectionProcessor() {
-        return new ConnectionProcessor(getServerURL(), store_, deviceId_, sslContext_, requestHeaderCustomValues);
+        return new ConnectionProcessor(baseInfoProvider.getServerURL(), storageProvider, deviceIdProvider_, configProvider, requestInfoProvider, sslContext_, requestHeaderCustomValues, L);
     }
 
     public boolean queueContainsTemporaryIdItems() {
-        String[] storedRequests = getCountlyStore().connections();
+        String[] storedRequests = storageProvider.getRequests();
         String temporaryIdTag = "&device_id=" + DeviceId.temporaryCountlyDeviceId;
 
         for (String storedRequest : storedRequests) {
@@ -719,6 +847,22 @@ public class ConnectionQueue {
         }
 
         return false;
+    }
+
+    void addRequestToQueue(final @NonNull String requestData, final boolean writeInSync) {
+        storageProvider.addRequest(requestData, writeInSync);
+    }
+
+    /**
+     * Returns true if no requests are current stored, false otherwise.
+     */
+    boolean isRequestQueueEmpty() {
+        String rawRequestQueue = storageProvider.getRequestQueueRaw();
+        if (rawRequestQueue.length() > 0) {
+            return false;
+        } else {
+            return true;
+        }
     }
 
     // for unit testing

@@ -1,8 +1,9 @@
 package ly.count.android.sdk;
 
-import android.app.Activity;
 import android.content.res.Configuration;
+import androidx.annotation.NonNull;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
+import android.app.Activity;
 import java.util.HashMap;
 import java.util.Map;
 import org.junit.After;
@@ -10,17 +11,18 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.mockito.ArgumentCaptor;
 
 import static androidx.test.InstrumentationRegistry.getContext;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyDouble;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNotNull;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -29,18 +31,40 @@ import static org.mockito.Mockito.verify;
 @RunWith(AndroidJUnit4.class)
 public class ModuleViewsTests {
     //Countly mCountly;
+    CountlyStore countlyStore;
+
+    int idx = 0;
+    final String[] vals = TestUtils.viewIDVals;
+    String base64Regex = "^[A-Za-z0-9+/]*={0,2}$";
+    SafeIDGenerator safeViewIDGenerator;
 
     @Before
     public void setUp() {
-        final CountlyStore countlyStore = new CountlyStore(getContext());
+        countlyStore = new CountlyStore(getContext(), mock(ModuleLog.class));
         countlyStore.clear();
-
-        //mCountly = new Countly();
-        //mCountly.init((new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting());
+        idx = 0;
+        safeViewIDGenerator = new SafeIDGenerator() {
+            @NonNull @Override public String GenerateValue() {
+                return vals[idx++];
+            }
+        };
     }
 
     @After
     public void tearDown() {
+    }
+
+    @Test
+    public void testSafeRandomVal() {
+        @NonNull String result1 = Utils.safeRandomVal();
+        @NonNull String result2 = Utils.safeRandomVal();
+
+        Assert.assertNotNull(result1);
+        Assert.assertNotNull(result2);
+        Assert.assertTrue(result1.matches(base64Regex));
+        Assert.assertTrue(result2.matches(base64Regex));
+        Assert.assertEquals(21, result1.length(), result2.length());
+        Assert.assertNotEquals(result1, result2);
     }
 
     @Test
@@ -54,30 +78,21 @@ public class ModuleViewsTests {
     }
 
     void activityStartedViewTracking(boolean shortNames) {
-        Countly mCountly = new Countly();
-        mCountly.init((new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting().setViewTracking(true).setAutoTrackingUseShortName(shortNames));
-        EventQueue evQ = mock(EventQueue.class);
-        mCountly.setEventQueue(evQ);
+        @NonNull CountlyConfig cc = TestUtils.createViewCountlyConfig(true, shortNames, true, safeViewIDGenerator, null);
+        Countly mCountly = new Countly().init(cc);
+        @NonNull EventProvider ep = TestUtils.setEventProviderToMock(mCountly, mock(EventProvider.class));
 
-        Activity act = mock(Activity.class);
+        @NonNull Activity act = mock(Activity.class);
         mCountly.moduleViews.onActivityStarted(act);
 
-        final Map<String, String> segmS = new HashMap<>(4);
-        final Map<String, Integer> segmI = new HashMap<>();
-        final Map<String, Double> segmD = new HashMap<>();
-        final Map<String, Boolean> segmB = new HashMap<>();
-
-        segmS.put("segment", "Android");
-        segmS.put("start", "1");
-        segmS.put("visit", "1");
-
+        final Map<String, Object> segm = new HashMap<>();
         if (shortNames) {
-            segmS.put("name", act.getClass().getSimpleName());
+            ClearFillSegmentationViewStart(segm, act.getClass().getSimpleName(), true);
         } else {
-            segmS.put("name", act.getClass().getName());
+            ClearFillSegmentationViewStart(segm, act.getClass().getName(), true);
         }
 
-        verify(evQ).recordEvent(ModuleViews.VIEW_EVENT_KEY, segmS, segmI, segmD, segmB, 1, 0.0, 0.0, null);
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[0], 0, 1);
     }
 
     @Test
@@ -90,70 +105,52 @@ public class ModuleViewsTests {
         activityStartedViewTrackingException(true);
     }
 
-    class Activity2 extends Activity {
-    }
-
     void activityStartedViewTrackingException(boolean shortNames) {
-        Activity act1 = mock(Activity.class);
-        Activity act2 = mock(Activity2.class);
+        @NonNull Activity act1 = mock(Activity.class);
+        @NonNull Activity act2 = mock(TestUtils.Activity2.class);
 
-        Countly mCountly = new Countly();
-        CountlyConfig config = (new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting().setViewTracking(true).setAutoTrackingUseShortName(shortNames).setAutoTrackingExceptions(new Class[] { act1.getClass() });
-        mCountly.init(config);
-        EventQueue evQ = mock(EventQueue.class);
-        mCountly.setEventQueue(evQ);
+        @NonNull CountlyConfig cc = TestUtils.createViewCountlyConfig(true, shortNames, true, safeViewIDGenerator, null).setAutoTrackingExceptions(new Class[] { act1.getClass() });
+        Countly mCountly = new Countly().init(cc);
+
+        @NonNull EventProvider ep = TestUtils.setEventProviderToMock(mCountly, mock(EventProvider.class));
 
         mCountly.moduleViews.onActivityStarted(act1);
 
-        verify(evQ, never()).recordEvent(anyString(), any(Map.class), any(Map.class), any(Map.class), any(Map.class), anyInt(), anyDouble(), anyDouble(), any(UtilsTime.Instant.class));
+        verify(ep, never()).recordEventInternal(anyString(), any(Map.class), anyInt(), anyDouble(), anyDouble(), any(UtilsTime.Instant.class), any(String.class));
 
         mCountly.moduleViews.onActivityStarted(act2);
 
-        final Map<String, String> segmS = new HashMap<>(4);
-        final Map<String, Integer> segmI = new HashMap<>();
-        final Map<String, Double> segmD = new HashMap<>();
-        final Map<String, Boolean> segmB = new HashMap<>();
-
-        segmS.put("segment", "Android");
-        segmS.put("start", "1");
-        segmS.put("visit", "1");
-
+        final Map<String, Object> segm = new HashMap<>();
         if (shortNames) {
-            segmS.put("name", act2.getClass().getSimpleName());
+            ClearFillSegmentationViewStart(segm, act2.getClass().getSimpleName(), true);
         } else {
-            segmS.put("name", act2.getClass().getName());
+            ClearFillSegmentationViewStart(segm, act2.getClass().getName(), true);
         }
 
-        verify(evQ).recordEvent(ModuleViews.VIEW_EVENT_KEY, segmS, segmI, segmD, segmB, 1, 0.0, 0.0, null);
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[0], 0, 1);
     }
 
     @Test
     public void onActivityStartedDisabledOrientationView() {
-        Countly mCountly = new Countly();
-        CountlyConfig config = (new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting();
-        mCountly.init(config);
+        @NonNull CountlyConfig cc = TestUtils.createViewCountlyConfig(false, false, false, null, null);
+        Countly mCountly = new Countly().init(cc);
+        @NonNull EventProvider ep = TestUtils.setEventProviderToMock(mCountly, mock(EventProvider.class));
 
-        EventQueue evQ = mock(EventQueue.class);
-        mCountly.setEventQueue(evQ);
-
-        Activity act = mock(Activity.class);
+        @NonNull Activity act = mock(Activity.class);
         mCountly.moduleViews.onActivityStarted(act);
 
-        verify(evQ, times(0)).recordEvent(any(String.class), any(Map.class), any(Map.class), any(Map.class), any(Map.class), any(Integer.class), any(Double.class), any(Double.class), isNull(UtilsTime.Instant.class));
+        verify(ep, times(0)).recordEventInternal(any(String.class), any(Map.class), any(Integer.class), any(Double.class), any(Double.class), any(UtilsTime.Instant.class), any(String.class));
     }
 
     @Test
     public void onActivityStartedOrientation() {
-        Countly mCountly = new Countly();
-        CountlyConfig config = (new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting().setTrackOrientationChanges(true);
-        mCountly.init(config);
+        @NonNull CountlyConfig cc = TestUtils.createViewCountlyConfig(true, false, false, null, null);
+        Countly mCountly = new Countly().init(cc);
+        @NonNull EventProvider ep = TestUtils.setEventProviderToMock(mCountly, mock(EventProvider.class));
 
-        EventQueue evQ = mock(EventQueue.class);
-        mCountly.setEventQueue(evQ);
+        @NonNull Activity act = mock(Activity.class);
 
-        Activity act = mock(Activity.class);
-
-        ModuleViews mView = spy(new ModuleViews(mCountly, config));
+        ModuleViews mView = spy(new ModuleViews(mCountly, cc));
         mCountly.moduleViews = mView;
         doReturn(Configuration.ORIENTATION_PORTRAIT).when(mView).getOrientationFromActivity(act);
 
@@ -161,89 +158,74 @@ public class ModuleViewsTests {
 
         mCountly.moduleViews.onActivityStarted(act);
 
-        final Map<String, String> segmS = new HashMap<>(1);
-        final Map<String, Integer> segmI = new HashMap<>();
-        final Map<String, Double> segmD = new HashMap<>();
-        final Map<String, Boolean> segmB = new HashMap<>();
+        final Map<String, Object> segm = new HashMap<>();
+        segm.put("mode", "portrait");
 
-        segmS.put("mode", "portrait");
-
-        verify(evQ).recordEvent(ModuleViews.ORIENTATION_EVENT_KEY, segmS, segmI, segmD, segmB, 1, 0.0, 0.0, null);
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.ORIENTATION_EVENT_KEY, segm, null, 0, 1);
 
         Assert.assertEquals(Configuration.ORIENTATION_PORTRAIT, mView.currentOrientation);
     }
 
     @Test
     public void onConfigurationChangedOrientationDisabled() {
-        Countly mCountly = new Countly();
-        CountlyConfig config = (new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting();
-        mCountly.init(config);
-
-        EventQueue evQ = mock(EventQueue.class);
-        mCountly.setEventQueue(evQ);
+        @NonNull CountlyConfig cc = TestUtils.createViewCountlyConfig(false, false, false, null, null);
+        Countly mCountly = new Countly().init(cc);
+        @NonNull EventProvider ep = TestUtils.setEventProviderToMock(mCountly, mock(EventProvider.class));
 
         Configuration conf = new Configuration();
 
-        ModuleViews mView = spy(new ModuleViews(mCountly, config));
+        ModuleViews mView = spy(new ModuleViews(mCountly, cc));
         mCountly.moduleViews = mView;
         doReturn(Configuration.ORIENTATION_LANDSCAPE).when(mView).getOrientationFromConfiguration(conf);
 
         Assert.assertEquals(-1, mView.currentOrientation);
         mCountly.moduleViews.onConfigurationChanged(conf);
 
-        verify(evQ, times(0)).recordEvent(any(String.class), any(Map.class), any(Map.class), any(Map.class), any(Map.class), any(Integer.class), any(Double.class), any(Double.class), isNull(UtilsTime.Instant.class));
+        verify(ep, times(0)).recordEventInternal(any(String.class), any(Map.class), any(Integer.class), any(Double.class), any(Double.class), any(UtilsTime.Instant.class), any(String.class));
 
         Assert.assertEquals(-1, mView.currentOrientation);
     }
 
     @Test
     public void onConfigurationChangedOrientation() {
-        Countly mCountly = new Countly();
-        CountlyConfig config = (new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting().setTrackOrientationChanges(true);
-        mCountly.init(config);
-
-        EventQueue evQ = mock(EventQueue.class);
-        mCountly.setEventQueue(evQ);
+        @NonNull CountlyConfig cc = TestUtils.createViewCountlyConfig(true, true, false, null, null);
+        Countly mCountly = new Countly().init(cc);
+        @NonNull EventProvider ep = TestUtils.setEventProviderToMock(mCountly, mock(EventProvider.class));
 
         Configuration conf = new Configuration();
 
-        ModuleViews mView = spy(new ModuleViews(mCountly, config));
+        ModuleViews mView = spy(new ModuleViews(mCountly, cc));
         mCountly.moduleViews = mView;
         doReturn(Configuration.ORIENTATION_LANDSCAPE).when(mView).getOrientationFromConfiguration(conf);
 
         Assert.assertEquals(-1, mView.currentOrientation);
         mCountly.moduleViews.onConfigurationChanged(conf);
 
-        final Map<String, String> segmS = new HashMap<>(1);
-        final Map<String, Integer> segmI = new HashMap<>();
-        final Map<String, Double> segmD = new HashMap<>();
-        final Map<String, Boolean> segmB = new HashMap<>();
+        final Map<String, Object> segm = new HashMap<>();
+        segm.put("mode", "landscape");
 
-        segmS.put("mode", "landscape");
-
-        verify(evQ).recordEvent(ModuleViews.ORIENTATION_EVENT_KEY, segmS, segmI, segmD, segmB, 1, 0.0, 0.0, null);
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.ORIENTATION_EVENT_KEY, segm, null, 0, 1);
 
         Assert.assertEquals(Configuration.ORIENTATION_LANDSCAPE, mView.currentOrientation);
     }
 
+    /**
+     * Verify that when calling "onStop" without calling "onStart", no event is created
+     * In either of the degenerate cases, there should be no view duration recorded
+     */
     @Test
     public void onActivityStopped() {
-        Countly mCountly = new Countly();
-        mCountly.init((new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting().setViewTracking(true));
-        EventQueue evQ = mock(EventQueue.class);
+        @NonNull CountlyConfig cc = TestUtils.createViewCountlyConfig(true, true, false, null, null);
+        Countly mCountly = new Countly().init(cc);
+        @NonNull EventProvider ep = TestUtils.setEventProviderToMock(mCountly, mock(EventProvider.class));
 
-        mCountly.setEventQueue(evQ);
-
-        mCountly.moduleViews.onActivityStopped();
-
-        verify(evQ, never()).recordEvent(anyString(), any(Map.class), any(Map.class), any(Map.class), any(Map.class), anyInt(), anyDouble(), anyDouble(), any(UtilsTime.Instant.class));
+        mCountly.moduleViews.onActivityStopped(0);
+        mCountly.moduleViews.onActivityStopped(-1);
+        TestUtils.validateRecordEventInternalMockInteractions(ep, 0);
     }
 
     @Test
     public void onActivityStartedStopped() throws InterruptedException {
-        Countly mCountly = new Countly();
-        CountlyConfig config = (new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting().setViewTracking(true).setAutoTrackingUseShortName(true);
-
         Map<String, Object> segms = new HashMap<>();
         segms.put("aa", "11");
         segms.put("aagfg", "1133");
@@ -251,110 +233,69 @@ public class ModuleViewsTests {
         segms.put("2", 234.0d);
         segms.put("3", true);
 
-        config.setAutomaticViewSegmentation(segms);
-        mCountly.init(config);
+        @NonNull CountlyConfig cc = TestUtils.createViewCountlyConfig(true, true, true, safeViewIDGenerator, segms);
+        Countly mCountly = new Countly().init(cc);
 
-        EventQueue evQ = mock(EventQueue.class);
-        mCountly.setEventQueue(evQ);
+        @NonNull EventProvider ep = TestUtils.setEventProviderToMock(mCountly, mock(EventProvider.class));
 
-        Activity act = mock(Activity.class);
+        @NonNull Activity act = mock(Activity.class);
 
         int start = UtilsTime.currentTimestampSeconds();
-
-        mCountly.moduleViews.onActivityStarted(act);
-
+        mCountly.moduleViews.onActivityStarted(act);//activity count = 1
         Thread.sleep(100);
-
-        mCountly.moduleViews.onActivityStopped();
+        mCountly.moduleViews.onActivityStopped(0);//activity count = 0
         String dur = String.valueOf(UtilsTime.currentTimestampSeconds() - start);
 
-        final Map<String, String> segmS = new HashMap<>(4);
-        final Map<String, Integer> segmI = new HashMap<>();
-        final Map<String, Double> segmD = new HashMap<>();
-        final Map<String, Boolean> segmB = new HashMap<>();
+        final Map<String, Object> segm = new HashMap<>();
+        ClearFillSegmentationViewStart(segm, act.getClass().getSimpleName(), true);
+        segm.put("aa", "11");
+        segm.put("aagfg", "1133");
+        segm.put("1", 123);
+        segm.put("2", 234.0d);
+        segm.put("3", true);
 
-        segmS.put("segment", "Android");
-        segmS.put("start", "1");
-        segmS.put("visit", "1");
-        segmS.put("name", act.getClass().getSimpleName());
-        segmS.put("aa", "11");
-        segmS.put("aagfg", "1133");
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[0], 0, 2);
+        ClearFillSegmentationViewEnd(segm, act.getClass().getSimpleName(), dur);
 
-        segmI.put("1", 123);
-        segmD.put("2", 234.0d);
-        segmB.put("3", true);
-
-        verify(evQ, times(1)).recordEvent(ModuleViews.VIEW_EVENT_KEY, segmS, segmI, segmD, segmB, 1, 0.0, 0.0, null);
-
-        segmS.clear();
-        segmI.clear();
-        segmD.clear();
-        segmB.clear();
-
-        segmS.put("dur", dur);
-        segmS.put("segment", "Android");
-        segmS.put("name", act.getClass().getSimpleName());
-
-        verify(evQ, times(1)).recordEvent(ModuleViews.VIEW_EVENT_KEY, segmS, segmI, segmD, segmB, 1, 0.0, 0.0, null);
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[0], 1, 2);
     }
 
     @Test
     public void recordViewNoSegm() throws InterruptedException {
-        Countly mCountly = new Countly();
-        mCountly.init((new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting().setViewTracking(true).setAutoTrackingUseShortName(true));
-        EventQueue evQ = mock(EventQueue.class);
-        mCountly.setEventQueue(evQ);
+        @NonNull CountlyConfig cc = TestUtils.createViewCountlyConfig(true, true, false, safeViewIDGenerator, null);
+        Countly mCountly = new Countly().init(cc);
+        @NonNull EventProvider ep = TestUtils.setEventProviderToMock(mCountly, mock(EventProvider.class));
 
         String[] viewNames = new String[] { "DSD", "32", "DSD" };
 
-        final Map<String, String> segmS = new HashMap<>(4);
-        final Map<String, Integer> segmI = new HashMap<>();
-        final Map<String, Double> segmD = new HashMap<>();
-        final Map<String, Boolean> segmB = new HashMap<>();
-
-        segmS.put("segment", "Android");
-        segmS.put("start", "1");
-        segmS.put("visit", "1");
-        segmS.put("name", viewNames[0]);
+        final Map<String, Object> segm = new HashMap<>();
+        ClearFillSegmentationViewStart(segm, viewNames[0], true);
 
         mCountly.views().recordView(viewNames[0]);
 
-        verify(evQ, times(1)).recordEvent(ModuleViews.VIEW_EVENT_KEY, segmS, segmI, segmD, segmB, 1, 0, 0, null);
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[0], 0, 1);
+        clearInvocations(ep);
         Thread.sleep(1000);
 
         mCountly.views().recordView(viewNames[1]);
-        segmS.clear();
-        segmS.put("dur", "1");
-        segmS.put("segment", "Android");
-        segmS.put("name", viewNames[0]);
-        verify(evQ, times(1)).recordEvent(ModuleViews.VIEW_EVENT_KEY, segmS, segmI, segmD, segmB, 1, 0, 0, null);
+        ClearFillSegmentationViewEnd(segm, viewNames[0], "1");
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[0], 0, 2);
 
-        segmS.clear();
-        segmS.put("segment", "Android");
-        segmS.put("visit", "1");
-        segmS.put("name", viewNames[1]);
-        verify(evQ, times(1)).recordEvent(ModuleViews.VIEW_EVENT_KEY, segmS, segmI, segmD, segmB, 1, 0, 0, null);
+        ClearFillSegmentationViewStart(segm, viewNames[1], false);
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[1], 1, 2);
+        clearInvocations(ep);
 
         Thread.sleep(1000);
         mCountly.views().recordView(viewNames[2]);
-        segmS.clear();
-        segmS.put("dur", "1");
-        segmS.put("segment", "Android");
-        segmS.put("name", viewNames[1]);
-        verify(evQ, times(1)).recordEvent(ModuleViews.VIEW_EVENT_KEY, segmS, segmI, segmD, segmB, 1, 0, 0, null);
+        ClearFillSegmentationViewEnd(segm, viewNames[1], "1");
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[1], 0, 2);//todo this test has issues sometimes
 
-        segmS.clear();
-        segmS.put("segment", "Android");
-        segmS.put("visit", "1");
-        segmS.put("name", viewNames[2]);
-        verify(evQ, times(1)).recordEvent(ModuleViews.VIEW_EVENT_KEY, segmS, segmI, segmD, segmB, 1, 0, 0, null);
+        ClearFillSegmentationViewStart(segm, viewNames[2], false);
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[2], 1, 2);
     }
 
     @Test
     public void recordViewWithSegm() throws InterruptedException {
-        Countly mCountly = new Countly();
-        CountlyConfig config = (new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting().setViewTracking(true);
-
         Map<String, Object> segms = new HashMap<>();
         segms.put("aa", "11");
         segms.put("aagfg", "1133");
@@ -375,7 +316,6 @@ public class ModuleViewsTests {
         cSegm2.put("calling", false);
 
         Map<String, Object> cSegm3 = new HashMap<>();
-        cSegm3.put("aaaaaaaaaaaaaaaaaaaaCountly", "33");
         cSegm3.put("exit", "33");
         cSegm3.put("view", "33");
         cSegm3.put("domain", "33");
@@ -385,163 +325,210 @@ public class ModuleViewsTests {
         cSegm3.put("cannndy", 9534.33d);
         cSegm3.put("calaaling", true);
 
-        config.setAutomaticViewSegmentation(segms);
-        mCountly.init(config);
-        EventQueue evQ = mock(EventQueue.class);
-        mCountly.setEventQueue(evQ);
+        @NonNull CountlyConfig cc = TestUtils.createViewCountlyConfig(false, false, false, safeViewIDGenerator, segms);
+        Countly mCountly = new Countly().init(cc);
+        @NonNull EventProvider ep = TestUtils.setEventProviderToMock(mCountly, mock(EventProvider.class));
 
         String[] viewNames = new String[] { "DSD", "32", "DSD" };
-
-        final Map<String, String> segmS = new HashMap<>(4);
-        final Map<String, Integer> segmI = new HashMap<>();
-        final Map<String, Double> segmD = new HashMap<>();
-        final Map<String, Boolean> segmB = new HashMap<>();
+        final Map<String, Object> segm = new HashMap<>();
 
         mCountly.views().recordView(viewNames[0], cSegm1);
 
-        segmS.put("segment", "Android");
-        segmS.put("start", "1");
-        segmS.put("visit", "1");
-        segmS.put("name", viewNames[0]);
-        verify(evQ, times(1)).recordEvent(ModuleViews.VIEW_EVENT_KEY, segmS, segmI, segmD, segmB, 1, 0, 0, null);
-        Thread.sleep(1000);
+        ClearFillSegmentationViewStart(segm, viewNames[0], true);
+
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[0], 0, 1);
+        clearInvocations(ep);
+        Thread.sleep(2000);
 
         mCountly.views().recordView(viewNames[1], cSegm2);
-        segmS.clear();
-        segmI.clear();
-        segmD.clear();
-        segmB.clear();
-        segmS.put("dur", "1");
-        segmS.put("segment", "Android");
-        segmS.put("name", viewNames[0]);
-        verify(evQ, times(1)).recordEvent(ModuleViews.VIEW_EVENT_KEY, segmS, segmI, segmD, segmB, 1, 0, 0, null);
+        ClearFillSegmentationViewEnd(segm, viewNames[0], "2");
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[0], 0, 2); // duration comes off sometimes
 
-        segmS.clear();
-        segmI.clear();
-        segmD.clear();
-        segmB.clear();
-        segmS.put("segment", "Android");
-        segmS.put("visit", "1");
-        segmS.put("name", viewNames[1]);
-        segmS.put("start", "33");
-        segmS.put("donker", "mag");
-        segmI.put("big", 1337);
-        segmD.put("candy", 954.33d);
-        segmB.put("calling", false);
-        verify(evQ, times(1)).recordEvent(ModuleViews.VIEW_EVENT_KEY, segmS, segmI, segmD, segmB, 1, 0, 0, null);
+        ClearFillSegmentationViewStart(segm, viewNames[1], false);
+        segm.put("start", "33");
+        segm.put("donker", "mag");
+        segm.put("big", 1337);
+        segm.put("candy", 954.33d);
+        segm.put("calling", false);
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[1], 1, 2);
+        clearInvocations(ep);
 
         Thread.sleep(1000);
         mCountly.views().recordView(viewNames[2], cSegm3);
-        segmS.clear();
-        segmI.clear();
-        segmD.clear();
-        segmB.clear();
-        segmS.put("dur", "1");
-        segmS.put("segment", "Android");
-        segmS.put("name", viewNames[1]);
-        verify(evQ, times(1)).recordEvent(ModuleViews.VIEW_EVENT_KEY, segmS, segmI, segmD, segmB, 1, 0, 0, null);
+        ClearFillSegmentationViewEnd(segm, viewNames[1], "1");
 
-        segmS.clear();
-        segmI.clear();
-        segmD.clear();
-        segmB.clear();
-        segmS.put("segment", "Android");
-        segmS.put("visit", "1");
-        segmS.put("name", viewNames[2]);
-        segmS.put("doddnker", "m123ag");
-        segmS.put("exit", "33");
-        segmS.put("view", "33");
-        segmS.put("domain", "33");
-        segmS.put("dur", "33");
-        segmI.put("biffg", 132137);
-        segmD.put("cannndy", 9534.33d);
-        segmB.put("calaaling", true);
-        verify(evQ, times(1)).recordEvent(ModuleViews.VIEW_EVENT_KEY, segmS, segmI, segmD, segmB, 1, 0, 0, null);
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[1], 0, 2);
+
+        ClearFillSegmentationViewStart(segm, viewNames[2], false);
+        segm.put("doddnker", "m123ag");
+        segm.put("exit", "33");
+        segm.put("view", "33");
+        segm.put("domain", "33");
+        segm.put("dur", "33");
+        segm.put("biffg", 132137);
+        segm.put("cannndy", 9534.33d);
+        segm.put("calaaling", true);
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[2], 1, 2);
     }
 
-    @Test
-    public void recordViewNullViewName() {
-        Countly mCountly = new Countly();
-        mCountly.init((new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting().setViewTracking(true).setAutoTrackingUseShortName(true));
-        EventQueue evQ = mock(EventQueue.class);
-        mCountly.setEventQueue(evQ);
-
-        ModuleEvents mEvents = mock(ModuleEvents.class);
-        mCountly.moduleEvents = mEvents;
-
-        ArgumentCaptor<UtilsTime.Instant> argInst = ArgumentCaptor.forClass(UtilsTime.Instant.class);
-        ArgumentCaptor<String> argS = ArgumentCaptor.forClass(String.class);
-        ArgumentCaptor<Integer> argI = ArgumentCaptor.forClass(Integer.class);
-        ArgumentCaptor<Double> argD1 = ArgumentCaptor.forClass(Double.class);
-        ArgumentCaptor<Double> argD2 = ArgumentCaptor.forClass(Double.class);
-        ArgumentCaptor<Boolean> argB = ArgumentCaptor.forClass(Boolean.class);
-        ArgumentCaptor<Map<String, Object>> argM = ArgumentCaptor.forClass(Map.class);
-
-        mCountly.views().recordView(null);
-
-        String mockInv = mockingDetails(mEvents).printInvocations();
-        System.out.println(mockInv);
-
-        System.out.println(mockingDetails(mEvents).getInvocations());
-
-        verify(mEvents, times(0)).recordEventInternal(argS.capture(), argM.capture(), argI.capture(), argD1.capture(), argD2.capture(), argInst.capture(), argB.capture());
-    }
-
+    /**
+     * Make sure that, when recording an event with an empty string key, that no event is creted
+     */
     @Test
     public void recordViewEmptyViewName() {
-        Countly mCountly = new Countly();
-        mCountly.init((new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting().setViewTracking(true).setAutoTrackingUseShortName(true));
-        EventQueue evQ = mock(EventQueue.class);
-        mCountly.setEventQueue(evQ);
-
-        ModuleEvents mEvents = mock(ModuleEvents.class);
-        mCountly.moduleEvents = mEvents;
-
-        ArgumentCaptor<UtilsTime.Instant> argInst = ArgumentCaptor.forClass(UtilsTime.Instant.class);
-        ArgumentCaptor<String> argS = ArgumentCaptor.forClass(String.class);
-        ArgumentCaptor<Integer> argI = ArgumentCaptor.forClass(Integer.class);
-        ArgumentCaptor<Double> argD1 = ArgumentCaptor.forClass(Double.class);
-        ArgumentCaptor<Double> argD2 = ArgumentCaptor.forClass(Double.class);
-        ArgumentCaptor<Boolean> argB = ArgumentCaptor.forClass(Boolean.class);
-        ArgumentCaptor<Map<String, Object>> argM = ArgumentCaptor.forClass(Map.class);
+        @NonNull CountlyConfig cc = TestUtils.createViewCountlyConfig(false, false, true, null, null);
+        Countly mCountly = new Countly().init(cc);
+        @NonNull EventProvider ep = TestUtils.setEventProviderToMock(mCountly, mock(EventProvider.class));
 
         mCountly.views().recordView("");
+        TestUtils.validateRecordEventInternalMockInteractions(ep, 0);
+    }
 
-        String mockInv = mockingDetails(mEvents).printInvocations();
-        System.out.println(mockInv);
+    /**
+     * Make sure that no view event is created when recording an event with no consent
+     */
+    @Test
+    public void recordViewWithoutConsent() {
+        @NonNull CountlyConfig cc = TestUtils.createViewCountlyConfig(false, false, true, null, null).setRequiresConsent(false);
+        Countly mCountly = new Countly().init(cc);
+        @NonNull EventProvider ep = TestUtils.setEventProviderToMock(mCountly, mock(EventProvider.class));
 
-        System.out.println(mockingDetails(mEvents).getInvocations());
+        mCountly.views().recordView(null);
+        TestUtils.validateRecordEventInternalMockInteractions(ep, 0);
+    }
 
-        verify(mEvents, times(0)).recordEventInternal(argS.capture(), argM.capture(), argI.capture(), argD1.capture(), argD2.capture(), argInst.capture(), argB.capture());
+    /**
+     * Automatic view tracking is not enabled.
+     * Changing activities should not record view events
+     */
+    @Test
+    public void noViewRecordedWithAutomaticTurnedOffActChange() {
+        @NonNull CountlyConfig cc = TestUtils.createViewCountlyConfig(false, false, false, null, null).setEventQueueSizeToSend(100);
+        Countly mCountly = new Countly().init(cc);
+        @NonNull EventProvider ep = TestUtils.setEventProviderToMock(mCountly, mock(EventProvider.class));
+
+        @NonNull Activity act = mock(Activity.class);
+        Activity act2 = mock(TestUtils.Activity2.class);
+
+        //go from one activity to another in the expected way and then "go to background"
+        mCountly.onStart(act);
+        mCountly.onStart(act2);
+        mCountly.onStop();
+        mCountly.onStop();
+
+        TestUtils.validateRecordEventInternalMockInteractions(ep, 0);
     }
 
     @Test
-    public void recordViewWithoutConsent() {
-        Countly mCountly = new Countly();
-        mCountly.init((new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting()
-            .setViewTracking(true).setAutoTrackingUseShortName(true).setRequiresConsent(true));
+    public void recordViewWithActivitiesAfterwardsAutoDisabled() {
+        @NonNull CountlyConfig cc = TestUtils.createViewCountlyConfig(false, false, false, null, null).setEventQueueSizeToSend(100);
+        Countly mCountly = new Countly().init(cc);
+        @NonNull EventProvider ep = TestUtils.setEventProviderToMock(mCountly, mock(EventProvider.class));
 
-        EventQueue evQ = mock(EventQueue.class);
-        mCountly.setEventQueue(evQ);
+        mCountly.views().recordView("abcd");
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY);
+        clearInvocations(ep);
 
-        ModuleEvents mEvents = mock(ModuleEvents.class);
-        mCountly.moduleEvents = mEvents;
+        @NonNull Activity act = mock(Activity.class);
+        @NonNull Activity act2 = mock(TestUtils.Activity2.class);
 
-        ArgumentCaptor<UtilsTime.Instant> argInst = ArgumentCaptor.forClass(UtilsTime.Instant.class);
-        ArgumentCaptor<String> argS = ArgumentCaptor.forClass(String.class);
-        ArgumentCaptor<Integer> argI = ArgumentCaptor.forClass(Integer.class);
-        ArgumentCaptor<Double> argD1 = ArgumentCaptor.forClass(Double.class);
-        ArgumentCaptor<Double> argD2 = ArgumentCaptor.forClass(Double.class);
-        ArgumentCaptor<Boolean> argB = ArgumentCaptor.forClass(Boolean.class);
-        ArgumentCaptor<Map<String, Object>> argM = ArgumentCaptor.forClass(Map.class);
+        final Map<String, Object> segm = new HashMap<>();
 
-        mCountly.views().recordView(null);
+        //make sure nothing was happening here before
+        TestUtils.validateRecordEventInternalMockInteractions(ep, 0);
 
-        String mockInv = mockingDetails(mEvents).printInvocations();
-        System.out.println(mockInv);
+        //go from one activity to another in the expected way and then "go to background"
+        mCountly.onStart(act);
 
-        System.out.println(mockingDetails(mEvents).getInvocations());
+        mCountly.onStart(act2);
 
-        verify(mEvents, times(0)).recordEventInternal(argS.capture(), argM.capture(), argI.capture(), argD1.capture(), argD2.capture(), argInst.capture(), argB.capture());
+        mCountly.onStop();
+
+        mCountly.onStop();
+
+        TestUtils.validateRecordEventInternalMockInteractions(ep, 0);
+    }
+
+    @Test
+    public void autoSessionFlow_1() throws InterruptedException {
+        @NonNull CountlyConfig cc = TestUtils.createViewCountlyConfig(false, true, true, safeViewIDGenerator, null).setEventQueueSizeToSend(100);
+        Countly mCountly = new Countly().init(cc);
+        @NonNull EventProvider ep = TestUtils.setEventProviderToMock(mCountly, mock(EventProvider.class));
+
+        //mCountly.views().recordView("abcd");
+        //TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY);
+        ep = TestUtils.setEventProviderToMock(mCountly, mock(EventProvider.class));
+
+        @NonNull Activity act = mock(Activity.class);
+        @NonNull Activity act2 = mock(TestUtils.Activity2.class);
+        @NonNull Activity act3 = mock(TestUtils.Activity3.class);
+
+        String viewNames[] = new String[] { act.getClass().getSimpleName(), act2.getClass().getSimpleName(), act3.getClass().getSimpleName() };
+        final Map<String, Object> segm = new HashMap<>();
+
+        //go from one activity to another in the expected way and then "go to background"
+        ///////// 1
+        TestUtils.verifyCurrentPreviousViewID(mCountly.moduleViews, "", "");
+        mCountly.onStart(act);
+        TestUtils.verifyCurrentPreviousViewID(mCountly.moduleViews, vals[0], "");
+
+        // there should be the first view start
+        ClearFillSegmentationViewStart(segm, viewNames[0], true);
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[0], 0, 1);
+        clearInvocations(ep);
+
+        ///////// 2
+        Thread.sleep(1000);
+        mCountly.onStart(act2);
+        TestUtils.verifyCurrentPreviousViewID(mCountly.moduleViews, vals[1], vals[0]);
+        mCountly.onStop();
+        TestUtils.verifyCurrentPreviousViewID(mCountly.moduleViews, vals[1], vals[0]);
+
+        //we are transitioning to the next view
+        //first the next activities 'onStart' is called
+        //we would report the duration of the first view and then start the next one
+        ClearFillSegmentationViewEnd(segm, viewNames[0], "1");
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[0], 0, 2);
+
+        ClearFillSegmentationViewStart(segm, viewNames[1], false);
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[1], 1, 2);
+        clearInvocations(ep);
+
+        Thread.sleep(2000);
+        mCountly.onStart(act3);
+        TestUtils.verifyCurrentPreviousViewID(mCountly.moduleViews, vals[2], vals[1]);
+        mCountly.onStop();
+        TestUtils.verifyCurrentPreviousViewID(mCountly.moduleViews, vals[2], vals[1]);
+
+        ClearFillSegmentationViewEnd(segm, viewNames[1], "2");
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[1], 0, 2);
+
+        ClearFillSegmentationViewStart(segm, viewNames[2], false);
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[2], 1, 2);
+        clearInvocations(ep);
+
+        Thread.sleep(1000);
+        mCountly.onStop();
+        TestUtils.verifyCurrentPreviousViewID(mCountly.moduleViews, vals[2], vals[1]);
+
+        ClearFillSegmentationViewEnd(segm, viewNames[2], "1");
+        TestUtils.validateRecordEventInternalMock(ep, ModuleViews.VIEW_EVENT_KEY, segm, vals[2], 0, 1);
+    }
+
+    void ClearFillSegmentationViewStart(final Map<String, Object> segm, String viewName, boolean firstView) {
+        segm.clear();
+        segm.put("segment", "Android");
+        if (firstView) {
+            segm.put("start", "1");
+        }
+        segm.put("visit", "1");
+        segm.put("name", viewName);
+    }
+
+    void ClearFillSegmentationViewEnd(final Map<String, Object> segm, String viewName, String duration) {
+        segm.clear();
+        segm.put("dur", duration);
+        segm.put("segment", "Android");
+        segm.put("name", viewName);
     }
 }

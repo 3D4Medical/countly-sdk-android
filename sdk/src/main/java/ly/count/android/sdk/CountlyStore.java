@@ -21,16 +21,21 @@ THE SOFTWARE.
 */
 package ly.count.android.sdk;
 
+import android.annotation.SuppressLint;
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.util.Log;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import java.io.UnsupportedEncodingException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -47,66 +52,215 @@ import org.json.JSONObject;
  * NOTE: This class is only public to facilitate unit testing, because
  * of this bug in dexmaker: https://code.google.com/p/dexmaker/issues/detail?id=34
  */
-public class CountlyStore {
+public class CountlyStore implements StorageProvider, EventQueueProvider {
     private static final String PREFERENCES = "COUNTLY_STORE";
     private static final String PREFERENCES_PUSH = "ly.count.android.api.messaging";
-    private static final String DELIMITER = ":::";
-    private static final String CONNECTIONS_PREFERENCE = "CONNECTIONS";
+    static final String DELIMITER = ":::";
+    private static final String REQUEST_PREFERENCE = "CONNECTIONS";
     private static final String EVENTS_PREFERENCE = "EVENTS";
     private static final String STAR_RATING_PREFERENCE = "STAR_RATING";
     private static final String CACHED_ADVERTISING_ID = "ADVERTISING_ID";
     private static final String REMOTE_CONFIG_VALUES = "REMOTE_CONFIG";
+    private static final String STORAGE_SCHEMA_VERSION = "SCHEMA_VERSION";
+    private static final String PREFERENCE_KEY_ID_ID = "ly.count.android.api.DeviceId.id";
+    private static final String PREFERENCE_KEY_ID_TYPE = "ly.count.android.api.DeviceId.type";
+    private static final String PREFERENCE_SERVER_CONFIG = "SERVER_CONFIG";
+
     private static final String CACHED_PUSH_ACTION_ID = "PUSH_ACTION_ID";
     private static final String CACHED_PUSH_ACTION_INDEX = "PUSH_ACTION_INDEX";
     private static final String CACHED_PUSH_MESSAGING_MODE = "PUSH_MESSAGING_MODE";
     private static final String CACHED_PUSH_MESSAGING_PROVIDER = "PUSH_MESSAGING_PROVIDER";
-    private static final int MAX_EVENTS = 100;
-    static int MAX_REQUESTS = 1000;//value is configurable for tests
+    private static final int MAX_EVENTS = 1000;//the maximum amount of events that can be held in the event queue
 
     private final SharedPreferences preferences_;
     private final SharedPreferences preferencesPush_;
 
     private static final String CONSENT_GCM_PREFERENCES = "ly.count.android.api.messaging.consent.gcm";
 
+    ModuleLog L;
+
+    ConfigurationProvider configurationProvider;
+
+    int maxRequestQueueSize = 1000;
+
+    //explicit storage fields
+    boolean explicitStorageModeEnabled = false;
+    boolean esDirtyFlag = false;
+    String esRequestQueueCache = null;//'null' is a special value that indicates that it hasn't read what is in persistent storage
+    String esEventQueueCache = null;//'null' is a special value that indicates that it hasn't read what is in persistent storage
+
     /**
      * Constructs a CountlyStore object.
      *
      * @param context used to retrieve storage meta data, must not be null.
-     * @throws IllegalArgumentException if context is null
      */
-    CountlyStore(final Context context) {
+    public CountlyStore(final Context context, ModuleLog logModule) {
+        this(context, logModule, false);
+    }
+
+    public CountlyStore(final Context context, ModuleLog logModule, boolean explicitStorageModeEnabled) {
         if (context == null) {
             throw new IllegalArgumentException("must provide valid context");
         }
+        this.explicitStorageModeEnabled = explicitStorageModeEnabled;
         preferences_ = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);
         preferencesPush_ = createPreferencesPush(context);
+        L = logModule;
+    }
+
+    public void setLimits(final int maxRequestQueueSize) {
+        this.maxRequestQueueSize = maxRequestQueueSize;
+    }
+
+    public void setConfigurationProvider(ConfigurationProvider configurationProvider) {
+        this.configurationProvider = configurationProvider;
     }
 
     static SharedPreferences createPreferencesPush(Context context) {
         return context.getSharedPreferences(PREFERENCES_PUSH, Context.MODE_PRIVATE);
     }
 
+    private @NonNull String storageReadRequestQueue() {
+        if (explicitStorageModeEnabled) {
+            //L.v("[CountlyStore] Returning RQ from cache");
+            if (esRequestQueueCache == null) {
+                L.v("[CountlyStore] Reading initial RQ from storage");
+                esRequestQueueCache = preferences_.getString(REQUEST_PREFERENCE, "");
+            }
+
+            return esRequestQueueCache;
+        } else {
+            //L.v("[CountlyStore] Returning RQ from preferences");
+            return preferences_.getString(REQUEST_PREFERENCE, "");
+        }
+    }
+
+    private void storageWriteRequestQueue(@Nullable String requestQueue, boolean writeInSync) {
+        if (explicitStorageModeEnabled) {
+            //L.v("[CountlyStore] Writing RQ to cache");
+            esRequestQueueCache = requestQueue;
+            esDirtyFlag = true;
+        } else {
+            //L.v("[CountlyStore] Writing RQ to preferences");
+            SharedPreferences.Editor editor = preferences_.edit().putString(REQUEST_PREFERENCE, requestQueue);
+
+            if (writeInSync) {
+                editor.commit();
+            } else {
+                editor.apply();
+            }
+        }
+    }
+
+    private @NonNull String storageReadEventQueue() {
+        if (explicitStorageModeEnabled) {
+            //L.v("[CountlyStore] Returning EQ from cache");
+            if (esEventQueueCache == null) {
+                L.v("[CountlyStore] Reading initial EQ from storage");
+                esEventQueueCache = preferences_.getString(EVENTS_PREFERENCE, "");
+            }
+
+            return esEventQueueCache;
+        } else {
+            //L.v("[CountlyStore] Returning EQ from preferences");
+            return preferences_.getString(EVENTS_PREFERENCE, "");
+        }
+    }
+
+    private void storageWriteEventQueue(@Nullable String eventQueue, boolean writeInSync) {
+        if (explicitStorageModeEnabled) {
+            L.v("[CountlyStore] Writing EQ to cache");
+            esEventQueueCache = eventQueue;
+            esDirtyFlag = true;
+        } else {
+            L.v("[CountlyStore] Writing EQ to preferences");
+            SharedPreferences.Editor editor = preferences_.edit().putString(EVENTS_PREFERENCE, eventQueue);
+
+            if (writeInSync) {
+                editor.commit();
+            } else {
+                editor.apply();
+            }
+        }
+    }
+
+    public synchronized void esWriteCacheToStorage(@Nullable ExplicitStorageCallback callback) {
+        L.v("[CountlyStore] Trying to write ES cache to storage[" + explicitStorageModeEnabled + "], is dirty flag:[" + esDirtyFlag + "]");
+        if (explicitStorageModeEnabled) {
+            if (esDirtyFlag) {
+                boolean writePerformed = false;//flag for indicating if anything will be written
+                SharedPreferences.Editor spe = preferences_.edit();
+
+                //if it's not 'null' then it means that it is written to
+                if (esRequestQueueCache != null) {
+                    //check if the cached request queue matches the one in persistent memory
+                    String currentRQValue = preferences_.getString(REQUEST_PREFERENCE, "");
+                    if (!esRequestQueueCache.equals(currentRQValue)) {
+                        writePerformed = true;
+                        spe.putString(REQUEST_PREFERENCE, esRequestQueueCache);
+                    }
+                }
+
+                //if it's not 'null' then it means that it is written to
+                if (esEventQueueCache != null) {
+                    //check if the cached event queue matches the one in persistent memory
+                    String currentEQValue = preferences_.getString(EVENTS_PREFERENCE, "");
+                    if (!esEventQueueCache.equals((currentEQValue))) {
+                        writePerformed = true;
+                        spe.putString(EVENTS_PREFERENCE, esEventQueueCache);
+                    }
+                }
+
+                if (writePerformed) {
+                    //commit the changes if needed
+                    spe.commit();
+                }
+                esDirtyFlag = false;//clear the dirty flag
+
+                //signal the caller about the write that was potentially done
+                if (callback != null) {
+                    callback.WriteToStorageFinished(writePerformed);
+                }
+            } else {
+                if (callback != null) {
+                    callback.WriteToStorageFinished(false);
+                }
+            }
+        }
+    }
+
+    @Override
+    public void setServerConfig(String config) {
+        //PREFERENCE_SERVER_CONFIG
+        preferences_.edit().putString(PREFERENCE_SERVER_CONFIG, config).apply();
+    }
+
+    @Override
+    public String getServerConfig() {
+        return preferences_.getString(PREFERENCE_SERVER_CONFIG, null);
+    }
+
     /**
      * Returns an unsorted array of the current stored connections.
      */
-    public String[] connections() {
-        final String joinedConnStr = preferences_.getString(CONNECTIONS_PREFERENCE, "");
+    public synchronized String[] getRequests() {
+        final String joinedConnStr = storageReadRequestQueue();
         return joinedConnStr.length() == 0 ? new String[0] : joinedConnStr.split(DELIMITER);
     }
 
     /**
      * Returns an unsorted array of the current stored event JSON strings.
      */
-    public String[] events() {
-        final String joinedEventsStr = preferences_.getString(EVENTS_PREFERENCE, "");
+    public synchronized String[] getEvents() {
+        final String joinedEventsStr = storageReadEventQueue();
         return joinedEventsStr.length() == 0 ? new String[0] : joinedEventsStr.split(DELIMITER);
     }
 
     /**
      * Returns a list of the current stored events, sorted by timestamp from oldest to newest.
      */
-    public List<Event> eventsList() {
-        final String[] array = events();
+    public synchronized List<Event> getEventList() {
+        final String[] array = getEvents();
         final List<Event> events = new ArrayList<>(array.length);
         for (String s : array) {
             try {
@@ -130,67 +284,110 @@ public class CountlyStore {
     }
 
     /**
-     * Returns true if no connections are current stored, false otherwise.
+     * Returns the number of events in the local event queue.
+     *
+     * @return the number of events in the local event queue
      */
-    public boolean isEmptyConnections() {
-        return preferences_.getString(CONNECTIONS_PREFERENCE, "").length() == 0;
+    public synchronized int getEventQueueSize() {
+        return getEvents().length;
+    }
+
+    /**
+     * Removes all current events from the local queue and returns them as a
+     * URL-encoded JSON string that can be submitted to a ConnectionQueue.
+     *
+     * @return URL-encoded JSON string of event data from the local event queue
+     */
+    public synchronized String getEventsForRequestAndEmptyEventQueue() {
+        String result;
+
+        final List<Event> events = getEventList();
+
+        final JSONArray eventArray = new JSONArray();
+        for (Event e : events) {
+            eventArray.put(e.toJSON());
+        }
+
+        result = eventArray.toString();
+
+        removeEvents(events);
+
+        try {
+            result = java.net.URLEncoder.encode(result, "UTF-8");
+        } catch (UnsupportedEncodingException e) {
+            // should never happen because Android guarantees UTF-8 support
+        }
+
+        return result;
+    }
+
+    @NonNull public synchronized String getRequestQueueRaw() {
+        return storageReadRequestQueue();
     }
 
     /**
      * Adds a connection to the local store.
      *
-     * @param str the connection to be added, ignored if null or empty
+     * @param requestStr the connection to be added, ignored if null or empty
      */
-    public synchronized void addConnection(final String str) {
-        if (str != null && str.length() > 0) {
-            final List<String> connections = new ArrayList<>(Arrays.asList(connections()));
-            if (connections.size() < MAX_REQUESTS) {
+    @SuppressLint("ApplySharedPref")
+    public synchronized void addRequest(@NonNull final String requestStr, final boolean writeInSync) {
+        if (configurationProvider != null && !configurationProvider.getTrackingEnabled()) {
+            L.w("[CountlyStore] addRequest, Tracking config is disabled, request will not be added to the request queue.");
+            return;
+        }
+
+        if (requestStr != null && requestStr.length() > 0) {
+            final List<String> connections = new ArrayList<>(Arrays.asList(getRequests()));
+
+            L.v("[CountlyStore] addRequest, s:[" + writeInSync + "] new q size:[" + (connections.size() + 1) + "] r:[" + requestStr + "]");
+            if (connections.size() < maxRequestQueueSize) {
                 //request under max requests, add as normal
-                connections.add(str);
-                preferences_.edit().putString(CONNECTIONS_PREFERENCE, join(connections, DELIMITER)).apply();
+                connections.add(requestStr);
+                storageWriteRequestQueue(Utils.joinCountlyStore(connections, DELIMITER), writeInSync);
             } else {
                 //reached the limit, start deleting oldest requests
-                if (Countly.sharedInstance().isLoggingEnabled()) {
-                    Log.w(Countly.TAG, "[CountlyStore] Store reached it's limit, deleting oldest request");
-                }
+                L.w("[CountlyStore] Store reached it's limit, deleting oldest request");
 
                 deleteOldestRequest();
-                addConnection(str);
+                addRequest(requestStr, writeInSync);
             }
+        } else {
+            L.w("[CountlyStore] addRequest, providing null or empty request string");
         }
     }
 
     synchronized void deleteOldestRequest() {
-        final List<String> connections = new ArrayList<>(Arrays.asList(connections()));
+        final List<String> connections = new ArrayList<>(Arrays.asList(getRequests()));
         connections.remove(0);
-        preferences_.edit().putString(CONNECTIONS_PREFERENCE, join(connections, DELIMITER)).apply();
+        storageWriteRequestQueue(Utils.joinCountlyStore(connections, DELIMITER), false);
     }
 
     /**
      * Removes a connection from the local store.
      *
-     * @param str the connection to be removed, ignored if null or empty,
+     * @param requestStr the connection to be removed, ignored if null or empty,
      * or if a matching connection cannot be found
      */
-    public synchronized void removeConnection(final String str) {
-        if (str != null && str.length() > 0) {
-            final List<String> connections = new ArrayList<>(Arrays.asList(connections()));
-            if (connections.remove(str)) {
-                preferences_.edit().putString(CONNECTIONS_PREFERENCE, join(connections, DELIMITER)).apply();
+    public synchronized void removeRequest(final String requestStr) {
+        if (requestStr != null && requestStr.length() > 0) {
+            final List<String> connections = new ArrayList<>(Arrays.asList(getRequests()));
+            if (connections.remove(requestStr)) {
+                storageWriteRequestQueue(Utils.joinCountlyStore(connections, DELIMITER), false);
             }
         }
     }
 
-    protected synchronized void replaceConnections(final String[] newConns) {
+    public synchronized void replaceRequests(final String[] newConns) {
         if (newConns != null) {
             final List<String> connections = new ArrayList<>(Arrays.asList(newConns));
-            replaceConnectionsList(connections);
+            replaceRequestList(connections);
         }
     }
 
-    protected synchronized void replaceConnectionsList(final List<String> newConns) {
+    public synchronized void replaceRequestList(final List<String> newConns) {
         if (newConns != null) {
-            preferences_.edit().putString(CONNECTIONS_PREFERENCE, join(newConns, DELIMITER)).apply();
+            storageWriteRequestQueue(Utils.joinCountlyStore(newConns, DELIMITER), false);
         }
     }
 
@@ -199,41 +396,56 @@ public class CountlyStore {
      *
      * @param event event to be added to the local store, must not be null
      */
+    // TODO:
     void addEvent(final Event event) {
-        final List<Event> events = eventsList();
+        if (configurationProvider != null && !configurationProvider.getTrackingEnabled()) {
+            L.w("[CountlyStore] addEvent, Tracking config is disabled, event will not be added to the request queue.");
+            return;
+        }
+
+        final List<Event> events = getEventList();
         if (events.size() < MAX_EVENTS) {
             events.add(event);
-            preferences_.edit().putString(EVENTS_PREFERENCE, joinEvents(events, DELIMITER)).apply();
+            setEventData(joinEvents(events, DELIMITER));
         }
+    }
+
+    /**
+     * set the new value in event data storage
+     *
+     * @param eventData
+     */
+    void setEventData(String eventData) {
+        storageWriteEventQueue(eventData, false);
     }
 
     /**
      * Set the preferences that are used for the star rating
      */
-    void setStarRatingPreferences(String prefs) {
+    public synchronized void setStarRatingPreferences(String prefs) {
         preferences_.edit().putString(STAR_RATING_PREFERENCE, prefs).apply();
     }
 
     /**
      * Get the preferences that are used for the star rating
      */
-    String getStarRatingPreferences() {
+    public synchronized String getStarRatingPreferences() {
         return preferences_.getString(STAR_RATING_PREFERENCE, "");
     }
 
-    void setRemoteConfigValues(String values) {
+    public synchronized void setRemoteConfigValues(String values) {
         preferences_.edit().putString(REMOTE_CONFIG_VALUES, values).apply();
     }
 
-    String getRemoteConfigValues() {
+    public synchronized String getRemoteConfigValues() {
         return preferences_.getString(REMOTE_CONFIG_VALUES, "");
     }
 
-    void setCachedAdvertisingId(String advertisingId) {
+    public synchronized void setCachedAdvertisingId(String advertisingId) {
         preferences_.edit().putString(CACHED_ADVERTISING_ID, advertisingId).apply();
     }
 
-    String getCachedAdvertisingId() {
+    public synchronized String getCachedAdvertisingId() {
         return preferences_.getString(CACHED_ADVERTISING_ID, "");
     }
 
@@ -245,7 +457,7 @@ public class CountlyStore {
         return preferencesPush_.getBoolean(CONSENT_GCM_PREFERENCES, false);
     }
 
-    public static Boolean getConsentPushNoInit(Context context) {
+    public synchronized static Boolean getConsentPushNoInit(Context context) {
         SharedPreferences sp = createPreferencesPush(context);
         return sp.getBoolean(CONSENT_GCM_PREFERENCES, false);
     }
@@ -262,11 +474,26 @@ public class CountlyStore {
      * @param sum sum associated with the custom event, if not used, pass zero.
      * NaN and infinity values will be quietly ignored.
      */
-    public synchronized void addEvent(final String key, final Map<String, Object> segmentation, final Map<String, Integer> segmentationInt, final Map<String, Double> segmentationDouble, final Map<String, Boolean> segmentationBoolean,
-        final long timestamp, final int hour, final int dow, final int count, final double sum, final double dur) {
+    public void recordEventToEventQueue(final String key, final Map<String, Object> segmentation, final int count, final double sum, final double dur, final long timestamp, final int hour, final int dow, final @NonNull String eventID, final @Nullable String previousViewId,
+        final @Nullable String currentViewId, final @Nullable String previousEventId) {
+        Map<String, Object> segmentationObject = null;
+        Map<String, Integer> segmentationInt = null;
+        Map<String, Double> segmentationDouble = null;
+        Map<String, Boolean> segmentationBoolean = null;
+
+        if (segmentation != null && segmentation.size() > 0) {
+            segmentationObject = new HashMap<>();
+            segmentationInt = new HashMap<>();
+            segmentationDouble = new HashMap<>();
+            segmentationBoolean = new HashMap<>();
+            Map<String, Object> segmentationReminder = new HashMap<>();
+
+            Utils.fillInSegmentation(segmentation, segmentationObject, segmentationInt, segmentationDouble, segmentationBoolean, segmentationReminder);
+        }
+
         final Event event = new Event();
         event.key = key;
-        event.segmentation = segmentation;
+        event.segmentation = segmentationObject;
         event.segmentationDouble = segmentationDouble;
         event.segmentationInt = segmentationInt;
         event.segmentationBoolean = segmentationBoolean;
@@ -276,6 +503,10 @@ public class CountlyStore {
         event.count = count;
         event.sum = sum;
         event.dur = dur;
+        event.id = eventID;
+        event.pvid = previousViewId;
+        event.cvid = currentViewId;
+        event.peid = previousEventId;
 
         addEvent(event);
     }
@@ -288,9 +519,9 @@ public class CountlyStore {
      */
     public synchronized void removeEvents(final Collection<Event> eventsToRemove) {
         if (eventsToRemove != null && eventsToRemove.size() > 0) {
-            final List<Event> events = eventsList();
+            final List<Event> events = getEventList();
             if (events.removeAll(eventsToRemove)) {
-                preferences_.edit().putString(EVENTS_PREFERENCE, joinEvents(events, DELIMITER)).apply();
+                storageWriteEventQueue(joinEvents(events, DELIMITER), false);
             }
         }
     }
@@ -308,13 +539,17 @@ public class CountlyStore {
         for (Event e : collection) {
             strings.add(e.toJSON().toString());
         }
-        return join(strings, delimiter);
+        return Utils.joinCountlyStore(strings, delimiter);
     }
 
     public static synchronized void cachePushData(String id_key, String index_key, Context context) {
         SharedPreferences sp = createPreferencesPush(context);
-        sp.edit().putString(CACHED_PUSH_ACTION_ID, id_key).apply();
-        sp.edit().putString(CACHED_PUSH_ACTION_INDEX, index_key).apply();
+        SharedPreferences.Editor spe = sp.edit();
+
+        spe.putString(CACHED_PUSH_ACTION_ID, id_key);
+        spe.putString(CACHED_PUSH_ACTION_INDEX, index_key);
+
+        spe.apply();
     }
 
     String[] getCachedPushData() {
@@ -325,8 +560,11 @@ public class CountlyStore {
     }
 
     void clearCachedPushData() {
-        preferencesPush_.edit().remove(CACHED_PUSH_ACTION_ID).apply();
-        preferencesPush_.edit().remove(CACHED_PUSH_ACTION_INDEX).apply();
+        SharedPreferences.Editor spe = preferencesPush_.edit();
+
+        spe.remove(CACHED_PUSH_ACTION_ID);
+        spe.remove(CACHED_PUSH_ACTION_INDEX);
+        spe.apply();
     }
 
     public static void cacheLastMessagingMode(int mode, Context context) {
@@ -349,54 +587,116 @@ public class CountlyStore {
         return sp.getInt(CACHED_PUSH_MESSAGING_PROVIDER, 0);
     }
 
-    /**
-     * Joins all the strings in the specified collection into a single string with the specified delimiter.
-     */
-    static String join(final Collection<String> collection, final String delimiter) {
-        final StringBuilder builder = new StringBuilder();
-
-        int i = 0;
-        for (String s : collection) {
-            builder.append(s);
-            if (++i < collection.size()) {
-                builder.append(delimiter);
-            }
-        }
-
-        return builder.toString();
-    }
-
-    /**
-     * Retrieves a preference from local store.
-     *
-     * @param key the preference key
-     */
-    public synchronized String getPreference(final String key) {
-        return preferences_.getString(key, null);
-    }
-
-    /**
-     * Adds a preference to local store.
-     *
-     * @param key the preference key
-     * @param value the preference value, supply null value to remove preference
-     */
-    public synchronized void setPreference(final String key, final String value) {
-        if (value == null) {
-            preferences_.edit().remove(key).apply();
-        } else {
-            preferences_.edit().putString(key, value).apply();
-        }
-    }
-
     // for unit testing
-    synchronized void clear() {
+    public synchronized void clear() {
         final SharedPreferences.Editor prefsEditor = preferences_.edit();
         prefsEditor.remove(EVENTS_PREFERENCE);
-        prefsEditor.remove(CONNECTIONS_PREFERENCE);
+        prefsEditor.remove(REQUEST_PREFERENCE);
         prefsEditor.clear();
         prefsEditor.apply();
 
+        //clear explicit storage things
+        esDirtyFlag = false;
+        esRequestQueueCache = null;
+        esEventQueueCache = null;
+
         preferencesPush_.edit().clear().apply();
+    }
+
+    @Nullable
+    public String getDeviceID() {
+        return preferences_.getString(PREFERENCE_KEY_ID_ID, null);
+    }
+
+    @Nullable
+    public String getDeviceIDType() {
+        return preferences_.getString(PREFERENCE_KEY_ID_TYPE, null);
+    }
+
+    public void setDeviceID(String id) {
+        if (id == null) {
+            preferences_.edit().remove(PREFERENCE_KEY_ID_ID).apply();
+        } else {
+            preferences_.edit().putString(PREFERENCE_KEY_ID_ID, id).apply();
+        }
+    }
+
+    public void setDeviceIDType(String type) {
+        if (type == null) {
+            preferences_.edit().remove(PREFERENCE_KEY_ID_TYPE).apply();
+        } else {
+            preferences_.edit().putString(PREFERENCE_KEY_ID_TYPE, type).apply();
+        }
+    }
+
+    public int getDataSchemaVersion() {
+        return preferences_.getInt(STORAGE_SCHEMA_VERSION, -1);
+    }
+
+    public void setDataSchemaVersion(int version) {
+        preferences_.edit().putInt(STORAGE_SCHEMA_VERSION, version).apply();
+    }
+
+    /**
+     * Check all used preferences to see if any one of the has set some data
+     * This would be an indicator that the SDK had been started before
+     *
+     * @return
+     */
+    @Override public boolean anythingSetInStorage() {
+        if (preferences_.getString(REQUEST_PREFERENCE, null) != null) {
+            return true;
+        }
+
+        if (preferences_.getString(EVENTS_PREFERENCE, null) != null) {
+            return true;
+        }
+
+        if (preferences_.getString(STAR_RATING_PREFERENCE, null) != null) {
+            return true;
+        }
+
+        if (preferences_.getString(CACHED_ADVERTISING_ID, null) != null) {
+            return true;
+        }
+
+        if (preferences_.getString(REMOTE_CONFIG_VALUES, null) != null) {
+            return true;
+        }
+
+        if (preferences_.getString(PREFERENCE_KEY_ID_ID, null) != null) {
+            return true;
+        }
+
+        if (preferences_.getString(PREFERENCE_KEY_ID_TYPE, null) != null) {
+            return true;
+        }
+
+        if (preferences_.getInt(STORAGE_SCHEMA_VERSION, -100) != -100) {
+            return true;
+        }
+
+        if (preferences_.getString(PREFERENCE_SERVER_CONFIG, null) != null) {
+            return true;
+        }
+
+        if (preferencesPush_.getInt(CACHED_PUSH_MESSAGING_MODE, -100) != -100) {
+            return true;
+        }
+
+        if (preferencesPush_.getInt(CACHED_PUSH_MESSAGING_PROVIDER, -100) != -100) {
+            return true;
+        }
+
+        if (preferencesPush_.getString(CACHED_PUSH_ACTION_ID, null) != null) {
+            return true;
+        }
+
+        //noinspection RedundantIfStatement
+        if (preferencesPush_.getString(CACHED_PUSH_ACTION_INDEX, null) != null) {
+            return true;
+        }
+
+        return false;
     }
 }

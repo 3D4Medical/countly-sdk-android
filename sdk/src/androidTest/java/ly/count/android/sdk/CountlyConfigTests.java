@@ -12,6 +12,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 
 import static androidx.test.InstrumentationRegistry.getContext;
+import static org.mockito.Mockito.mock;
 
 @RunWith(AndroidJUnit4.class)
 public class CountlyConfigTests {
@@ -23,7 +24,12 @@ public class CountlyConfigTests {
 
     @Test
     public void constructor() {
-        CountlyConfig config = new CountlyConfig(getContext(), "Som345345", "fsdf7349374");
+        Context ctx = getContext();
+        CountlyConfig config = new CountlyConfig(ctx, "Som345345", "fsdf7349374");
+
+        Assert.assertEquals(ctx, config.context);
+        Assert.assertEquals("Som345345", config.appKey);
+        Assert.assertEquals("fsdf7349374", config.serverURL);
 
         assertDefaultValues(config, false);
     }
@@ -33,7 +39,7 @@ public class CountlyConfigTests {
         String[] s = new String[] { "4234234234ff", "sssa2323", "sds", "sdfsdf232", "aa22", "xvcx", "hghn", "0gifg", "kfkfdd" };
         Context c = getContext();
         CountlyConfig config = new CountlyConfig();
-        CountlyStore cs = new CountlyStore(c);
+        CountlyStore cs = new CountlyStore(c, mock(ModuleLog.class));
 
         StarRatingCallback rc = new StarRatingCallback() {
             @Override
@@ -47,9 +53,8 @@ public class CountlyConfigTests {
             }
         };
 
-        RemoteConfig.RemoteConfigCallback rcc = new RemoteConfig.RemoteConfigCallback() {
-            @Override
-            public void callback(String error) {
+        RemoteConfigCallback rcc2 = new RemoteConfigCallback() {
+            @Override public void callback(String error) {
 
             }
         };
@@ -90,6 +95,12 @@ public class CountlyConfigTests {
         metricOverride.put("SomeKey", "123");
         metricOverride.put("_Carrier", "BoneyK");
 
+        ModuleLog.LogCallback logCallback = new ModuleLog.LogCallback() {
+            @Override public void LogHappened(String logMessage, ModuleLog.LogLevel logLevel) {
+
+            }
+        };
+
         Application app = new Application();
 
         assertDefaultValues(config, true);
@@ -100,7 +111,7 @@ public class CountlyConfigTests {
         config.setCountlyStore(cs);
         config.checkForNativeCrashDumps(false);
         config.setDeviceId(s[2]);
-        config.setIdMode(DeviceId.Type.ADVERTISING_ID);
+        config.setIdMode(DeviceIdType.DEVELOPER_SUPPLIED);
         config.setStarRatingSessionLimit(1335);
         config.setStarRatingCallback(rc);
         config.setStarRatingTextDismiss(s[3]);
@@ -112,7 +123,7 @@ public class CountlyConfigTests {
         config.setAutoTrackingUseShortName(true);
         config.addCustomNetworkRequestHeaders(hv);
         config.setPushIntentAddMetadata(true);
-        config.setRemoteConfigAutomaticDownload(true, rcc);
+        config.setRemoteConfigAutomaticDownload(true, rcc2);
         config.setRequiresConsent(true);
         config.setConsentEnabled(fn);
         config.setHttpPostForced(true);
@@ -121,7 +132,7 @@ public class CountlyConfigTests {
         config.setParameterTamperingProtectionSalt(s[6]);
         config.setAutomaticViewSegmentation(vs);
         config.setAutoTrackingExceptions(act);
-        config.setTrackOrientationChanges(true);
+        config.setTrackOrientationChanges(false);
         config.setEventQueueSizeToSend(1337);
         config.enableManualSessionControl();
         config.setRecordAllThreadsWithCrash();
@@ -141,6 +152,10 @@ public class CountlyConfigTests {
         config.setDisableLocation();
         config.setLocation("CC", "city", "loc", "ip");
         config.setMetricOverride(metricOverride);
+        config.setAppStartTimestampOverride(123L);
+        config.enableManualAppLoadedTrigger();
+        config.enableManualForegroundBackgroundTriggerAPM();
+        config.setLogListener(logCallback);
 
         Assert.assertEquals(s[0], config.serverURL);
         Assert.assertEquals(c, config.context);
@@ -148,7 +163,6 @@ public class CountlyConfigTests {
         Assert.assertEquals(cs, config.countlyStore);
         Assert.assertFalse(config.checkForNativeCrashDumps);
         Assert.assertEquals(s[2], config.deviceID);
-        Assert.assertEquals(DeviceId.Type.ADVERTISING_ID, config.idMode);
         Assert.assertEquals(1335, config.starRatingSessionLimit);
         Assert.assertEquals(rc, config.starRatingCallback);
         Assert.assertEquals(s[3], config.starRatingTextDismiss);
@@ -160,8 +174,8 @@ public class CountlyConfigTests {
         Assert.assertTrue(config.autoTrackingUseShortName);
         Assert.assertEquals(hv, config.customNetworkRequestHeaders);
         Assert.assertTrue(config.pushIntentAddMetadata);
-        Assert.assertTrue(config.enableRemoteConfigAutomaticDownload);
-        Assert.assertEquals(rcc, config.remoteConfigCallback);
+        Assert.assertTrue(config.enableRemoteConfigAutomaticDownloadTriggers);
+        Assert.assertEquals(rcc2, config.remoteConfigCallbackLegacy);
         Assert.assertTrue(config.shouldRequireConsent);
         Assert.assertArrayEquals(fn, config.enabledFeatureNames);
         Assert.assertTrue(config.httpPostForced);
@@ -170,7 +184,7 @@ public class CountlyConfigTests {
         Assert.assertEquals(s[6], config.tamperingProtectionSalt);
         Assert.assertEquals(vs, config.automaticViewSegmentation);
         Assert.assertArrayEquals(act, config.autoTrackingExceptions);
-        Assert.assertTrue(config.trackOrientationChange);
+        Assert.assertFalse(config.trackOrientationChange);
         Assert.assertEquals(1337, config.eventQueueSizeThreshold.intValue());
         Assert.assertTrue(config.manualSessionControlEnabled);
         Assert.assertTrue(config.recordAllThreadsWithCrash);
@@ -179,7 +193,6 @@ public class CountlyConfigTests {
         Assert.assertArrayEquals(appCrawlerNames, config.appCrawlerNames);
         Assert.assertArrayEquals(certificateCerts, config.certificatePinningCertificates);
         Assert.assertArrayEquals(publicKeyCerts, config.publicKeyPinningCertificates);
-        Assert.assertTrue(config.enableAttribution);
         Assert.assertEquals(crashSegments, config.customCrashSegment);
         Assert.assertEquals(137, config.sessionUpdateTimerDelay.intValue());
         Assert.assertTrue(config.starRatingDialogIsCancellable);
@@ -193,6 +206,10 @@ public class CountlyConfigTests {
         Assert.assertEquals("loc", config.locationLocation);
         Assert.assertEquals("ip", config.locationIpAddress);
         Assert.assertEquals(metricOverride, config.metricOverride);
+        Assert.assertEquals((Long) 123l, config.appStartTimestampOverride);
+        Assert.assertTrue(config.appLoadedManualTrigger);
+        Assert.assertTrue(config.manualForegroundBackgroundTrigger);
+        Assert.assertEquals(logCallback, config.providedLogCallback);
 
         config.setLocation("CC", "city", "loc", "ip");
     }
@@ -215,12 +232,12 @@ public class CountlyConfigTests {
             Assert.assertNull(config.context);
             Assert.assertNull(config.serverURL);
             Assert.assertNull(config.appKey);
+            Assert.assertNull(config.application);
         }
 
         Assert.assertNull(config.countlyStore);
         Assert.assertTrue(config.checkForNativeCrashDumps);
         Assert.assertNull(config.deviceID);
-        Assert.assertNull(config.idMode);
         Assert.assertEquals(5, config.starRatingSessionLimit);
         Assert.assertNull(config.starRatingCallback);
         Assert.assertNull(config.starRatingTextDismiss);
@@ -232,8 +249,8 @@ public class CountlyConfigTests {
         Assert.assertFalse(config.autoTrackingUseShortName);
         Assert.assertNull(config.customNetworkRequestHeaders);
         Assert.assertFalse(config.pushIntentAddMetadata);
-        Assert.assertFalse(config.enableRemoteConfigAutomaticDownload);
-        Assert.assertNull(config.remoteConfigCallback);
+        Assert.assertFalse(config.enableRemoteConfigAutomaticDownloadTriggers);
+        Assert.assertNull(config.remoteConfigCallbackLegacy);
         Assert.assertFalse(config.shouldRequireConsent);
         Assert.assertNull(config.enabledFeatureNames);
         Assert.assertFalse(config.httpPostForced);
@@ -242,7 +259,7 @@ public class CountlyConfigTests {
         Assert.assertNull(config.tamperingProtectionSalt);
         Assert.assertNull(config.automaticViewSegmentation);
         Assert.assertNull(config.eventQueueSizeThreshold);
-        Assert.assertFalse(config.trackOrientationChange);
+        Assert.assertTrue(config.trackOrientationChange);
         Assert.assertFalse(config.manualSessionControlEnabled);
         Assert.assertFalse(config.recordAllThreadsWithCrash);
         Assert.assertFalse(config.disableUpdateSessionRequests);
@@ -250,13 +267,11 @@ public class CountlyConfigTests {
         Assert.assertNull(config.appCrawlerNames);
         Assert.assertNull(config.publicKeyPinningCertificates);
         Assert.assertNull(config.certificatePinningCertificates);
-        Assert.assertNull(config.enableAttribution);
         Assert.assertNull(config.customCrashSegment);
         Assert.assertNull(config.sessionUpdateTimerDelay);
         Assert.assertFalse(config.starRatingDialogIsCancellable);
         Assert.assertFalse(config.starRatingShownAutomatically);
         Assert.assertFalse(config.starRatingDisableAskingForEachAppVersion);
-        Assert.assertNull(config.application);
         Assert.assertFalse(config.recordAppStartTime);
         Assert.assertFalse(config.disableLocation);
         Assert.assertNull(config.locationCountyCode);
@@ -264,5 +279,9 @@ public class CountlyConfigTests {
         Assert.assertNull(config.locationLocation);
         Assert.assertNull(config.locationIpAddress);
         Assert.assertNull(config.metricOverride);
+        Assert.assertNull(config.appStartTimestampOverride);
+        Assert.assertFalse(config.appLoadedManualTrigger);
+        Assert.assertFalse(config.manualForegroundBackgroundTrigger);
+        Assert.assertNull(config.providedLogCallback);
     }
 }

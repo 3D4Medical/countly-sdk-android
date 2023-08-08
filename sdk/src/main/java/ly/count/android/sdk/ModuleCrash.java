@@ -2,12 +2,14 @@ package ly.count.android.sdk;
 
 import android.content.Context;
 import android.util.Base64;
-import android.util.Log;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.util.HashMap;
 import java.util.Map;
 
 public class ModuleCrash extends ModuleBase {
@@ -20,21 +22,26 @@ public class ModuleCrash extends ModuleBase {
 
     boolean recordAllThreads = false;
 
+    @Nullable
+    Map<String, Object> customCrashSegments = null;
+
     //interface for SDK users
     final Crashes crashesInterface;
 
-    ModuleCrash(Countly cly, CountlyConfig config) {
-        super(cly);
+    @Nullable
+    Map<String, String> metricOverride = null;
 
-        if (_cly.isLoggingEnabled()) {
-            Log.v(Countly.TAG, "[ModuleCrash] Initialising");
-        }
+    ModuleCrash(Countly cly, CountlyConfig config) {
+        super(cly, config);
+        L.v("[ModuleCrash] Initialising");
 
         setCrashFilterCallback(config.crashFilterCallback);
 
         recordAllThreads = config.recordAllThreadsWithCrash;
 
-        _cly.setCustomCrashSegmentsInternal(config.customCrashSegment);
+        setCustomCrashSegmentsInternal(config.customCrashSegment);
+
+        metricOverride = config.metricOverride;
 
         crashesInterface = new Crashes();
     }
@@ -44,19 +51,15 @@ public class ModuleCrash extends ModuleBase {
      *
      * @param context android context
      */
-    synchronized void checkForNativeCrashDumps(Context context) {
-        if (_cly.isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleCrash] Checking for native crash dumps");
-        }
+    void checkForNativeCrashDumps(Context context) {
+        L.d("[ModuleCrash] Checking for native crash dumps");
 
         String basePath = context.getCacheDir().getAbsolutePath();
         String finalPath = basePath + File.separator + countlyFolderName + File.separator + countlyNativeCrashFolderName;
 
         File folder = new File(finalPath);
         if (folder.exists()) {
-            if (_cly.isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[ModuleCrash] Native crash folder exists, checking for dumps");
-            }
+            L.d("[ModuleCrash] Native crash folder exists, checking for dumps");
 
             File[] dumpFiles = folder.listFiles();
 
@@ -66,9 +69,7 @@ public class ModuleCrash extends ModuleBase {
                 dumpFileCount = dumpFiles.length;
             }
 
-            if (_cly.isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[ModuleCrash] Crash dump folder contains [" + dumpFileCount + "] files");
-            }
+            L.d("[ModuleCrash] Crash dump folder contains [" + dumpFileCount + "] files");
 
             if (dumpFiles != null) {
                 for (File dumpFile : dumpFiles) {
@@ -80,19 +81,15 @@ public class ModuleCrash extends ModuleBase {
                 }
             }
         } else {
-            if (_cly.isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[ModuleCrash] Native crash folder does not exist");
-            }
+            L.d("[ModuleCrash] Native crash folder does not exist");
         }
     }
 
-    private synchronized void recordNativeException(File dumpFile) {
-        if (_cly.isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleCrash] Recording native crash dump: [" + dumpFile.getName() + "]");
-        }
+    private void recordNativeException(File dumpFile) {
+        L.d("[ModuleCrash] Recording native crash dump: [" + dumpFile.getName() + "]");
 
         //check for consent
-        if (!_cly.getConsent(Countly.CountlyFeatureNames.crashes)) {
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.crashes)) {
             return;
         }
 
@@ -105,9 +102,7 @@ public class ModuleCrash extends ModuleBase {
             buf.read(bytes, 0, bytes.length);
             buf.close();
         } catch (Exception e) {
-            if (_cly.isLoggingEnabled()) {
-                Log.e(Countly.TAG, "[ModuleCrash] Failed to read dump file bytes");
-            }
+            L.e("[ModuleCrash] Failed to read dump file bytes");
             e.printStackTrace();
             return;
         }
@@ -116,7 +111,94 @@ public class ModuleCrash extends ModuleBase {
         String dumpString = Base64.encodeToString(bytes, Base64.NO_WRAP);
 
         //record crash
-        _cly.connectionQueue_.sendCrashReport(dumpString, false, true, null);
+        sendCrashReportToQueue(dumpString, false, true, null);
+    }
+
+    public void sendCrashReportToQueue(String error, boolean nonfatal, boolean isNativeCrash, @Nullable final Map<String, Object> customSegmentation) {
+        L.d("[ModuleCrash] sendCrashReportToQueue");
+
+        Map<String, Object> combinedSegmentationValues = new HashMap<>();
+
+        if (customCrashSegments != null) {
+            combinedSegmentationValues.putAll(customCrashSegments);
+        }
+
+        if (customSegmentation != null) {
+            Utils.removeUnsupportedDataTypes(customSegmentation);
+            combinedSegmentationValues.putAll(customSegmentation);
+        }
+
+        //truncate crash segmentation
+        Utils.truncateSegmentationValues(combinedSegmentationValues, _cly.config_.maxSegmentationValues, "[ModuleCrash] sendCrashReportToQueue", L);
+
+        //limit the size of the crash report to 20k characters
+        if (!isNativeCrash) {
+            error = error.substring(0, Math.min(20000, error.length()));
+        }
+
+        final String crashData;
+        crashData = deviceInfo.getCrashDataString(_cly.context_, error, nonfatal, isNativeCrash, DeviceInfo.getLogs(), combinedSegmentationValues, deviceInfo, metricOverride);
+
+        requestQueueProvider.sendCrashReport(crashData, nonfatal);
+    }
+
+    /**
+     * Sets custom segments to be reported with crash reports
+     * In custom segments you can provide any string key values to segments crashes by
+     *
+     * @param segments Map&lt;String, Object&gt; key segments and their values
+     */
+    void setCustomCrashSegmentsInternal(Map<String, Object> segments) {
+        L.d("[ModuleCrash] Calling setCustomCrashSegmentsInternal");
+
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.crashes)) {
+            return;
+        }
+
+        if (segments != null) {
+            Utils.removeUnsupportedDataTypes(segments);
+        }
+        customCrashSegments = segments;
+    }
+
+    void enableCrashReporting() {
+        L.d("[ModuleCrash] Enabling unhandled crash reporting");
+        //get default handler
+        final Thread.UncaughtExceptionHandler oldHandler = Thread.getDefaultUncaughtExceptionHandler();
+
+        Thread.UncaughtExceptionHandler handler = new Thread.UncaughtExceptionHandler() {
+
+            @Override
+            public void uncaughtException(@NonNull Thread t, @NonNull Throwable e) {
+                L.d("[ModuleCrash] Uncaught crash handler triggered");
+                if (consentProvider.getConsent(Countly.CountlyFeatureNames.crashes)) {
+
+                    StringWriter sw = new StringWriter();
+                    PrintWriter pw = new PrintWriter(sw);
+                    e.printStackTrace(pw);
+
+                    //add other threads
+                    if (recordAllThreads) {
+                        addAllThreadInformationToCrash(pw);
+                    }
+
+                    String exceptionString = sw.toString();
+
+                    //check if it passes the crash filter
+                    if (!crashFilterCheck(exceptionString)) {
+                        sendCrashReportToQueue(exceptionString, false, false, null);
+                    }
+                }
+
+                //if there was another handler before
+                if (oldHandler != null) {
+                    //notify it also
+                    oldHandler.uncaughtException(t, e);
+                }
+            }
+        };
+
+        Thread.setDefaultUncaughtExceptionHandler(handler);
     }
 
     void setCrashFilterCallback(CrashFilterCallback callback) {
@@ -131,9 +213,7 @@ public class ModuleCrash extends ModuleBase {
      * @return true if a match was found
      */
     boolean crashFilterCheck(String crash) {
-        if (_cly.isLoggingEnabled()) {
-            Log.d(Countly.TAG, "[ModuleCrash] Calling crashFilterCheck");
-        }
+        L.d("[ModuleCrash] Calling crashFilterCheck");
 
         if (crashFilterCallback == null) {
             //no filter callback set, nothing to compare against
@@ -156,8 +236,8 @@ public class ModuleCrash extends ModuleBase {
 
             pw.println();
             pw.println("Thread " + thread.getName());
-            for (int a = 0; a < val.length; a++) {
-                pw.println(val[a].toString());
+            for (StackTraceElement stackTraceElement : val) {
+                pw.println(stackTraceElement.toString());
             }
         }
     }
@@ -169,23 +249,19 @@ public class ModuleCrash extends ModuleBase {
      * @param itIsHandled If the exception is handled or not (fatal)
      * @return Returns link to Countly for call chaining
      */
-    synchronized Countly recordExceptionInternal(final Throwable exception, final boolean itIsHandled, final Map<String, Object> customSegmentation) {
-        if (_cly.isLoggingEnabled()) {
-            Log.i(Countly.TAG, "[ModuleCrash] Logging exception, handled:[" + itIsHandled + "]");
-        }
+    Countly recordExceptionInternal(final Throwable exception, final boolean itIsHandled, final Map<String, Object> customSegmentation) {
+        L.i("[ModuleCrash] Logging exception, handled:[" + itIsHandled + "]");
 
         if (!_cly.isInitialized()) {
             throw new IllegalStateException("Countly.sharedInstance().init must be called before recording exceptions");
         }
 
-        if (!_cly.getConsent(Countly.CountlyFeatureNames.crashes)) {
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.crashes)) {
             return _cly;
         }
 
         if (exception == null) {
-            if (_cly.isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[ModuleCrash] recordException, provided exception was null, returning");
-            }
+            L.d("[ModuleCrash] recordException, provided exception was null, returning");
 
             return _cly;
         }
@@ -201,58 +277,43 @@ public class ModuleCrash extends ModuleBase {
         String exceptionString = sw.toString();
 
         if (crashFilterCheck(exceptionString)) {
-            if (_cly.isLoggingEnabled()) {
-                Log.d(Countly.TAG, "[ModuleCrash] Crash filter found a match, exception will be ignored, [" + exceptionString.substring(0, Math.min(exceptionString.length(), 60)) + "]");
-            }
+            L.d("[ModuleCrash] Crash filter found a match, exception will be ignored, [" + exceptionString.substring(0, Math.min(exceptionString.length(), 60)) + "]");
         } else {
-            _cly.connectionQueue_.sendCrashReport(exceptionString, itIsHandled, false, customSegmentation);
+            //in case the exception needs to be recorded, truncate it
+            //String[] splitRes = exceptionString.split("\n");
+            //int totalAllowedLines = _cly.config_.maxStackTraceThreadCount * _cly.config_.maxStackTraceLinesPerThread;
+            //StringBuilder sb = new StringBuilder(exceptionString.length());
+            //
+            //for(int a = 0 ; a < splitRes.length && a < totalAllowedLines ; a++) {
+            //    sb.append(splitRes[a].substring(0, Math.min(splitRes[a].length(), _cly.config_.maxStackTraceLineLength)));
+            //}
+            //sendCrashReportToQueue(sb.toString(), itIsHandled, false, customSegmentation);
+            sendCrashReportToQueue(exceptionString, itIsHandled, false, customSegmentation);
         }
         return _cly;
     }
 
-    @SuppressWarnings("InfiniteRecursion")
-    public void stackOverflow() {
-        this.stackOverflow();
-    }
-
-    @SuppressWarnings("ConstantConditions")
-    public synchronized Countly crashTest(int crashNumber) {
-
-        if (crashNumber == 1) {
-            if (_cly.isLoggingEnabled()) {
-                Log.d(Countly.TAG, "Running crashTest 1");
-            }
-
-            stackOverflow();
-        } else if (crashNumber == 2) {
-
-            if (_cly.isLoggingEnabled()) {
-                Log.d(Countly.TAG, "Running crashTest 2");
-            }
-
-            //noinspection UnusedAssignment,divzero
-            @SuppressWarnings("NumericOverflow") int test = 10 / 0;
-        } else if (crashNumber == 3) {
-
-            if (_cly.isLoggingEnabled()) {
-                Log.d(Countly.TAG, "Running crashTest 3");
-            }
-
-            throw new RuntimeException("This is a crash");
-        } else {
-            if (_cly.isLoggingEnabled()) {
-                Log.d(Countly.TAG, "Running crashTest 4");
-            }
-
-            String test = null;
-            //noinspection ResultOfMethodCallIgnored
-            test.charAt(1);
+    Countly addBreadcrumbInternal(@Nullable String breadcrumb) {
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.crashes)) {
+            return _cly;
         }
-        return Countly.sharedInstance();
+
+        if (breadcrumb == null || breadcrumb.isEmpty()) {
+            L.e("[Crashes] Can't add a null or empty crash breadcrumb");
+            return _cly;
+        }
+
+        DeviceInfo.addLog(breadcrumb, _cly.config_.maxBreadcrumbCount, _cly.config_.maxValueSize);
+        return _cly;
     }
 
     @Override
-    void initFinished(CountlyConfig config) {
+    void initFinished(@NonNull CountlyConfig config) {
+        //enable unhandled crash reporting
+        if (config.enableUnhandledCrashReporting) {
+            enableCrashReporting();
+        }
+
         //check for previous native crash dumps
         if (config.checkForNativeCrashDumps) {
             //flag so that this can be turned off during testing
@@ -274,23 +335,9 @@ public class ModuleCrash extends ModuleBase {
          */
         public Countly addCrashBreadcrumb(String record) {
             synchronized (_cly) {
-                if (_cly.isLoggingEnabled()) {
-                    Log.i(Countly.TAG, "[Crashes] Adding crash breadcrumb");
-                }
+                L.i("[Crashes] Adding crash breadcrumb");
 
-                if (!_cly.getConsent(Countly.CountlyFeatureNames.crashes)) {
-                    return _cly;
-                }
-
-                if (record == null || record.isEmpty()) {
-                    if (_cly.isLoggingEnabled()) {
-                        Log.e(Countly.TAG, "[Crashes] Can't add a null or empty crash breadcrumb");
-                    }
-                    return _cly;
-                }
-
-                CrashDetails.addLog(record);
-                return _cly;
+                return addBreadcrumbInternal(record);
             }
         }
 
@@ -337,7 +384,7 @@ public class ModuleCrash extends ModuleBase {
          * @return Returns link to Countly for call chaining
          */
         public Countly recordUnhandledException(Throwable exception) {
-            {
+            synchronized (_cly) {
                 return recordExceptionInternal(exception, false, null);
             }
         }
