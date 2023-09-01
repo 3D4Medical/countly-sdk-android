@@ -227,7 +227,17 @@ public class ModuleDeviceId extends ModuleBase implements OpenUDIDProvider, Devi
         if (retrievedID == null) //Not found if temp storage
         {
             Countly.sharedInstance().L.d("[OpenUDID] Generating openUDID");
-            retrievedID = UUID.randomUUID().toString();
+            if (BuildConfig.FOR_CHINA) {
+                retrievedID = UUID.randomUUID().toString();
+            } else {
+                //Try to get the ANDROID_ID
+                retrievedID = Settings.Secure.getString(_cly.context_.getContentResolver(), Settings.Secure.ANDROID_ID);
+                if (retrievedID == null || retrievedID.equals("9774d56d682e549c") || retrievedID.length() < 15) {
+                    //if ANDROID_ID is null, or it's equals to the GalaxyTab generic ANDROID_ID or is too short bad, generates a new one
+                    //the new one would be random
+                    retrievedID = UUID.randomUUID().toString();
+                }
+            }
 
             final SharedPreferences.Editor e = mPreferences.edit();
             e.putString(PREF_KEY, retrievedID);

@@ -27,10 +27,22 @@ android {
     debug {
       //should be set to 'true' for jacoco code coverage
       testCoverageEnabled = false
+      buildConfigField 'boolean', 'FOR_CHINA', 'false'
+    }
+    debugChina {
+      //should be set to 'true' for jacoco code coverage
+      testCoverageEnabled = false
+      buildConfigField 'boolean', 'FOR_CHINA', 'true'
     }
     release {
       minifyEnabled false
       proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+      buildConfigField 'boolean', 'FOR_CHINA', 'false'
+    }
+    releaseChina {
+      minifyEnabled false
+      proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+      buildConfigField 'boolean', 'FOR_CHINA', 'true'
     }
   }
 

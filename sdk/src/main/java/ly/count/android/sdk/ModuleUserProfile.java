@@ -40,7 +40,7 @@ public class ModuleUserProfile extends ModuleBase {
     String picture;
     static String picturePath;//protected only for testing
     String gender;
-    Map<String, String> custom;
+    Map<String, Object> custom;
     Map<String, JSONObject> customMods;
     int byear = 0;
 
@@ -291,9 +291,8 @@ public class ModuleUserProfile extends ModuleBase {
             return;
         }
 
-        //todo recheck if in the future these can be <String, Object>
         Map<String, String> dataNamedFields = new HashMap<>();
-        Map<String, String> dataCustomFields = new HashMap<>();
+        Map<String, Object> dataCustomFields = new HashMap<>();
 
         for (Map.Entry<String, Object> entry : data.entrySet()) {
             String key = entry.getKey();
@@ -310,7 +309,7 @@ public class ModuleUserProfile extends ModuleBase {
             }
 
             if (!isNamed) {
-                dataCustomFields.put(key, value.toString());
+                dataCustomFields.put(key, value);
             }
         }
 
