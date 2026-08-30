@@ -12,8 +12,6 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
-import static androidx.test.InstrumentationRegistry.getContext;
-import static java.lang.Thread.sleep;
 import static ly.count.android.sdk.RemoteConfigValueStoreTests.rcArrIntoJSON;
 import static ly.count.android.sdk.RemoteConfigValueStoreTests.rcEStr;
 import static org.mockito.Mockito.mock;
@@ -25,26 +23,26 @@ public class ModuleRemoteConfigTests {
     @Before
     public void setUp() {
         Countly.sharedInstance().setLoggingEnabled(true);
-        countlyStore = new CountlyStore(getContext(), mock(ModuleLog.class));
+        countlyStore = new CountlyStore(TestUtils.getContext(), mock(ModuleLog.class));
 
         countlyStore.clear();
         countlyStore.setDataSchemaVersion(MigrationHelper.DATA_SCHEMA_VERSIONS);
     }
 
     /**
-     * Consent removal should clear stored remote config values
+     * Consent removal shouldn't clear stored remote config values
      */
     @Test
     public void valuesClearedOnConsentRemoval() {
-        CountlyConfig config = (new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting();
+        CountlyConfig config = new CountlyConfig(TestUtils.getContext(), "appkey", "http://test.count.ly").setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting();
         config.setRequiresConsent(true);
         config.setConsentEnabled(new String[] { Countly.CountlyFeatureNames.remoteConfig });
         config.enableRemoteConfigValueCaching();
         config.enableRemoteConfigAutomaticTriggers();
-        Countly countly = (new Countly()).init(config);
+        Countly countly = new Countly().init(config);
 
         //set RC
-        String[] rcArr = new String[] { rcEStr("a", 123), rcEStr("b", "fg") };
+        String[] rcArr = { rcEStr("a", 123), rcEStr("b", "fg") };
         countlyStore.setRemoteConfigValues(RemoteConfigValueStore.dataFromString(rcArrIntoJSON(rcArr), false).dataToString());
 
         Assert.assertEquals(123, countly.remoteConfig().getValue("a").value);
@@ -52,7 +50,10 @@ public class ModuleRemoteConfigTests {
 
         countly.consent().removeConsentAll();
 
-        Assert.assertEquals(0, countly.remoteConfig().getValues().size());
+        Assert.assertEquals(2, countly.remoteConfig().getValues().size()); // values are cache cleared
+        for (Map.Entry<String, RCData> kv : countly.remoteConfig().getValues().entrySet()) {
+            Assert.assertTrue(kv.getValue().isCurrentUsersData);
+        }
     }
 
     /**
@@ -63,18 +64,35 @@ public class ModuleRemoteConfigTests {
     public void automaticRCTriggers() {
         for (int a = 0; a < 2; a++) {
             countlyStore.clear();
-            final int[] triggerCounter = new int[] { 0 };
+            final int[] triggerCounter = { 0 }; // because we now have server config fetch
             int intendedCount = 0;
 
-            CountlyConfig config = (new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting();
+            CountlyConfig config = new CountlyConfig(TestUtils.getContext(), "appkey", "http://test.count.ly").setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting().disableHealthCheck();
+            config.disableHealthCheck();//mocked tests fail without disabling this
             config.enableRemoteConfigAutomaticTriggers();
             if (a == 0) {
                 config.setRequiresConsent(true);
                 config.setConsentEnabled(new String[] { Countly.CountlyFeatureNames.remoteConfig });
             }
-            config.immediateRequestGenerator = () -> (ImmediateRequestI) (requestData, customEndpoint, cp, requestShouldBeDelayed, networkingIsEnabled, callback, log) -> {
-                triggerCounter[0]++;
+
+            config.immediateRequestGenerator = new ImmediateRequestGenerator() {
+                @Override public ImmediateRequestI CreateImmediateRequestMaker() {
+                    return (requestData, customEndpoint, cp, requestShouldBeDelayed, networkingIsEnabled, callback, log) -> {
+                        if (!requestData.endsWith("method=sc")) { // this is server config, disabling it for this test
+                            triggerCounter[0]++;
+                        }
+                    };
+                }
+
+                @Override public ImmediateRequestI CreatePreflightRequestMaker() {
+                    return (requestData, customEndpoint, cp, requestShouldBeDelayed, networkingIsEnabled, callback, log) -> {
+                        if (!requestData.endsWith("method=sc")) { // this is server config, disabling it for this test
+                            triggerCounter[0]++;
+                        }
+                    };
+                }
             };
+
             Countly countly = (new Countly()).init(config);
             Assert.assertEquals(++intendedCount, triggerCounter[0]);//init should create a request
 
@@ -89,12 +107,14 @@ public class ModuleRemoteConfigTests {
             }
 
             countly.deviceId().changeWithMerge("dd");
-            Assert.assertEquals(intendedCount, triggerCounter[0]);//changing device ID with merging should not create a request
+            Assert.assertEquals(++intendedCount, triggerCounter[0]);//changing device ID with merging should create a request
 
             countly.deviceId().changeWithoutMerge("dd11");
-            //todo the current behaviour is slightly out of spec as it would download RC after the RQ would have executed that request
-            //todo this should be updated once the RQ is reworked
-            Assert.assertEquals(intendedCount, triggerCounter[0]);//changing device ID without merging should create a request
+            if (a == 0) {
+                Assert.assertEquals(intendedCount, triggerCounter[0]);//changing device ID without merging won't create a request because all consents are revoked
+            } else {
+                Assert.assertEquals(++intendedCount, triggerCounter[0]);//changing device ID without merging would create a request because consent is not required
+            }
 
             countly.deviceId().enableTemporaryIdMode();
             Assert.assertEquals(intendedCount, triggerCounter[0]);//entering tempID mode should not create a request
@@ -124,10 +144,11 @@ public class ModuleRemoteConfigTests {
      */
     @Test
     public void rcValueCaching() {
+        boolean valuesAreCached = false;
         for (int a = 0; a < 4; a++) {
             countlyStore.clear();
 
-            CountlyConfig config = (new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting();
+            CountlyConfig config = TestUtils.createBaseConfig();
             config.enableRemoteConfigAutomaticTriggers();
 
             if (a == 0 || a == 1) {
@@ -137,9 +158,10 @@ public class ModuleRemoteConfigTests {
 
             if (a == 0 || a == 2) {
                 config.enableRemoteConfigValueCaching();
+                valuesAreCached = true;
             }
 
-            Countly countly = (new Countly()).init(config);
+            Countly countly = new Countly().init(config);
 
             Assert.assertEquals(0, countly.remoteConfig().getValues().size());
 
@@ -148,12 +170,12 @@ public class ModuleRemoteConfigTests {
             Assert.assertEquals(2, countly.remoteConfig().getValues().size());
             assertCValueCachedState(countly.remoteConfig().getValues(), false);
 
-            //changing with merging should leave no impact on this
+            //changing with merging should trigger caching
             countly.deviceId().changeWithMerge("dd");
-            Assert.assertEquals(2, countly.remoteConfig().getValues().size());
+            assertCValueCachedState(countly.remoteConfig().getValues(), valuesAreCached);
 
             //changing without merging should trigger caching. Lack of consent should leave no impact on this
-            assertCValueCachedState(countly.remoteConfig().getValues(), false);
+            assertCValueCachedState(countly.remoteConfig().getValues(), valuesAreCached);
             countly.deviceId().changeWithoutMerge("dd11");
 
             for (int b = 0; b < 2; b++) {
@@ -188,6 +210,8 @@ public class ModuleRemoteConfigTests {
                     Assert.assertEquals(0, countly.remoteConfig().getValues().size());
                 }
             }
+
+            valuesAreCached = false;
         }
     }
 
@@ -197,14 +221,14 @@ public class ModuleRemoteConfigTests {
         String[] rcArr = new String[] { rcEStr("a", 123), rcEStr("b", "fg") };
         countlyStore.setRemoteConfigValues(RemoteConfigValueStore.dataFromString(rcArrIntoJSON(rcArr), false).dataToString());
 
-        CountlyConfig config = (new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting();
+        CountlyConfig config = new CountlyConfig(TestUtils.getContext(), "appkey", "http://test.count.ly").setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting();
         config.enableRemoteConfigValueCaching();
-        Countly countly = (new Countly()).init(config);
+        Countly countly = new Countly().init(config);
 
         Assert.assertEquals(123, countly.remoteConfig().getValue("a").value);
         Assert.assertEquals("fg", countly.remoteConfig().getValue("b").value);
 
-        Countly countly2 = (new Countly()).init(config);
+        Countly countly2 = new Countly().init(config);
         Assert.assertEquals(123, countly2.remoteConfig().getValue("a").value);
         Assert.assertEquals("fg", countly2.remoteConfig().getValue("b").value);
     }
@@ -214,9 +238,9 @@ public class ModuleRemoteConfigTests {
      */
     @Test
     public void validateClear() {
-        CountlyConfig config = (new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting();
+        CountlyConfig config = new CountlyConfig(TestUtils.getContext(), "appkey", "http://test.count.ly").setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting();
         config.enableRemoteConfigValueCaching();
-        Countly countly = (new Countly()).init(config);
+        Countly countly = new Countly().init(config);
 
         //set RC
         String[] rcArr = new String[] { rcEStr("a", 123), rcEStr("b", "fg") };
@@ -267,15 +291,21 @@ public class ModuleRemoteConfigTests {
         RCDownloadCallback c5 = createCallback(cIndex++, resArray);
         RCDownloadCallback c6 = createCallback(cIndex, resArray);
 
-        CountlyConfig config = (new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableRemoteConfigAutomaticTriggers();
+        CountlyConfig config = new CountlyConfig(TestUtils.getContext(), "appkey", "http://test.count.ly").setDeviceId("1234").setLoggingEnabled(true).enableRemoteConfigAutomaticTriggers();
         config.RemoteConfigRegisterGlobalCallback(c1);
         config.RemoteConfigRegisterGlobalCallback(c2);
         config.setRemoteConfigAutomaticDownload(true, oldRCC);
-        config.immediateRequestGenerator = () -> (ImmediateRequestI) (requestData, customEndpoint, cp, requestShouldBeDelayed, networkingIsEnabled, callback, log) -> {
-            callback.callback(null);
+        config.immediateRequestGenerator = new ImmediateRequestGenerator() {
+            @Override public ImmediateRequestI CreateImmediateRequestMaker() {
+                return (requestData, customEndpoint, cp, requestShouldBeDelayed, networkingIsEnabled, callback, log) -> callback.callback(null);
+            }
+
+            @Override public ImmediateRequestI CreatePreflightRequestMaker() {
+                return (requestData, customEndpoint, cp, requestShouldBeDelayed, networkingIsEnabled, callback, log) -> callback.callback(null);
+            }
         };
 
-        Countly countly = (new Countly()).init(config);
+        Countly countly = new Countly().init(config);
 
         //check initial global ones
         Assert.assertEquals(1, resArray[0]);
@@ -319,9 +349,9 @@ public class ModuleRemoteConfigTests {
      */
     @Test
     public void validateGetters() throws JSONException {
-        CountlyConfig config = (new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting();
+        CountlyConfig config = new CountlyConfig(TestUtils.getContext(), "appkey", "http://test.count.ly").setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting();
         config.enableRemoteConfigValueCaching();
-        Countly countly = (new Countly()).init(config);
+        Countly countly = new Countly().init(config);
 
         //set RC
         JSONArray jArrI = new JSONArray("[3,\"44\",5.1,7.7]");
@@ -330,35 +360,56 @@ public class ModuleRemoteConfigTests {
         countlyStore.setRemoteConfigValues(RemoteConfigValueStore.dataFromString(rcArrIntoJSON(rcArr), false).dataToString());
 
         Assert.assertEquals(123, countly.remoteConfig().getValue("a").value);
+        Assert.assertEquals(123, countly.remoteConfig().getValueAndEnroll("a").value);
         Assert.assertEquals(123, countly.remoteConfig().getValueForKey("a"));
         Assert.assertFalse(countly.remoteConfig().getValue("a").isCurrentUsersData);
 
         Assert.assertEquals("fg", countly.remoteConfig().getValue("b").value);
+        Assert.assertEquals("fg", countly.remoteConfig().getValueAndEnroll("b").value);
         Assert.assertEquals("fg", countly.remoteConfig().getValueForKey("b"));
         Assert.assertTrue(countly.remoteConfig().getValue("b").isCurrentUsersData);
 
-        Assert.assertEquals(222222222222L, countly.remoteConfig().getValue("c").value);
-        Assert.assertEquals(222222222222L, countly.remoteConfig().getValueForKey("c"));
+        Assert.assertEquals(222_222_222_222L, countly.remoteConfig().getValue("c").value);
+        Assert.assertEquals(222_222_222_222L, countly.remoteConfig().getValueAndEnroll("c").value);
+        Assert.assertEquals(222_222_222_222L, countly.remoteConfig().getValueForKey("c"));
         Assert.assertFalse(countly.remoteConfig().getValue("c").isCurrentUsersData);
 
         Assert.assertEquals(1.5d, countly.remoteConfig().getValue("d").value);
+        Assert.assertEquals(1.5d, countly.remoteConfig().getValueAndEnroll("d").value);
         Assert.assertEquals(1.5d, countly.remoteConfig().getValueForKey("d"));
         Assert.assertTrue(countly.remoteConfig().getValue("d").isCurrentUsersData);
 
         Assert.assertEquals(jArrI.toString(), countly.remoteConfig().getValue("e").value.toString());
+        Assert.assertEquals(jArrI.toString(), countly.remoteConfig().getValueAndEnroll("e").value.toString());
         Assert.assertEquals(jArrI.toString(), countly.remoteConfig().getValueForKey("e").toString());
         Assert.assertFalse(countly.remoteConfig().getValue("e").isCurrentUsersData);
 
         Assert.assertEquals(jObjI.toString(), countly.remoteConfig().getValue("f").value.toString());
+        Assert.assertEquals(jObjI.toString(), countly.remoteConfig().getValueAndEnroll("f").value.toString());
         Assert.assertEquals(jObjI.toString(), countly.remoteConfig().getValueForKey("f").toString());
         Assert.assertTrue(countly.remoteConfig().getValue("f").isCurrentUsersData);
 
         Map<String, Object> valsOld = countly.remoteConfig().getAllValues();
         Map<String, RCData> valsNew = countly.remoteConfig().getValues();
+        Map<String, RCData> valsNewEnroll = countly.remoteConfig().getAllValuesAndEnroll();
 
         Assert.assertEquals(valsNew.size(), valsOld.size());
+        Assert.assertEquals(valsNew.size(), valsNewEnroll.size());
 
+        // for getValues
         for (Map.Entry<String, RCData> entry : valsNew.entrySet()) {
+            Object valN = entry.getValue().value;
+            Object valO = valsOld.get(entry.getKey());
+
+            if (valN instanceof JSONObject || valN instanceof JSONArray) {
+                Assert.assertEquals(valN.toString(), valO.toString());
+            } else {
+                Assert.assertEquals(valN, valO);
+            }
+        }
+
+        // for getAllValuesAndEnroll
+        for (Map.Entry<String, RCData> entry : valsNewEnroll.entrySet()) {
             Object valN = entry.getValue().value;
             Object valO = valsOld.get(entry.getKey());
 
@@ -375,13 +426,15 @@ public class ModuleRemoteConfigTests {
      */
     @Test
     public void passingBadValues() {
-        CountlyConfig config = (new CountlyConfig(getContext(), "appkey", "http://test.count.ly")).setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting();
+        CountlyConfig config = new CountlyConfig(TestUtils.getContext(), "appkey", "http://test.count.ly").setDeviceId("1234").setLoggingEnabled(true).enableCrashReporting();
         config.enableRemoteConfigValueCaching();
         config.enableRemoteConfigAutomaticTriggers();
-        Countly countly = (new Countly()).init(config);
+        Countly countly = new Countly().init(config);
 
         countly.remoteConfig().getValue(null);
         countly.remoteConfig().getValue("");
+        countly.remoteConfig().getValueAndEnroll(null);
+        countly.remoteConfig().getValueAndEnroll("");
         countly.remoteConfig().getValueForKey(null);
         countly.remoteConfig().getValueForKey("");
 
@@ -452,7 +505,7 @@ public class ModuleRemoteConfigTests {
      */
     @Test
     public void validateMergeReceivedResponse() throws Exception {
-        CountlyConfig cc = new CountlyConfig(getContext(), "aaa", "http://www.aa.bb");
+        CountlyConfig cc = new CountlyConfig(TestUtils.getContext(), "aaa", "http://www.aa.bb");
         Countly countly = new Countly();
         countly.init(cc);
 
@@ -490,6 +543,80 @@ public class ModuleRemoteConfigTests {
         Assert.assertEquals("yy", vals.get("87"));
         Assert.assertNotNull(vals.get("t"));
         Assert.assertEquals(0, ((JSONObject) vals.get("t")).length());
+    }
+
+    /**
+     * Concurrency test: simulate rapid merge operations while concurrently reading values
+     * to ensure no ConcurrentModificationException or data corruption occurs after introducing
+     * fine-grained remoteConfigLock and CopyOnWriteArrayList for callbacks.
+     */
+    @Test
+    public void concurrentMergeAndReads() throws Exception {
+        CountlyConfig cc = new CountlyConfig(TestUtils.getContext(), "appkey", "http://test.count.ly").setDeviceId("dev1").setLoggingEnabled(true);
+        cc.immediateRequestGenerator = new ImmediateRequestGenerator() {
+            @Override public ImmediateRequestI CreateImmediateRequestMaker() { return (a,b,c,d,e,f,g) -> { if (f!=null) f.callback(null); }; }
+            @Override public ImmediateRequestI CreatePreflightRequestMaker() { return (a,b,c,d,e,f,g) -> { if (f!=null) f.callback(null); }; }
+        };
+        Countly countly = new Countly().init(cc);
+
+        RemoteConfigValueStore rcvsA = RemoteConfigValueStore.dataFromString("{\"k1\":123,\"k2\":\"v2\"}", false);
+        RemoteConfigValueStore rcvsB = RemoteConfigValueStore.dataFromString("{\"k2\":777,\"k3\":{}}", false);
+        RemoteConfigValueStore rcvsC = RemoteConfigValueStore.dataFromString("{\"k4\":true,\"k5\":55.5}", false);
+
+        RemoteConfigValueStore[] arr = new RemoteConfigValueStore[] { rcvsA, rcvsB, rcvsC };
+
+        final int MERGE_THREADS = 3;
+        final int READ_THREADS = 4;
+        final int MERGE_OPS = 150;
+        final int READ_OPS = 600;
+
+        Thread[] mergers = new Thread[MERGE_THREADS];
+        Thread[] readers = new Thread[READ_THREADS];
+        final Exception[] failure = { null };
+
+        for (int i = 0; i < MERGE_THREADS; i++) {
+            final int idx = i;
+            mergers[i] = new Thread(() -> {
+                try {
+                    for (int j = 0; j < MERGE_OPS; j++) {
+                        RemoteConfigValueStore pick = arr[(idx + j) % arr.length];
+                        boolean clear = (j % 10) == 0; // occasionally force a clear path
+                        countly.moduleRemoteConfig.mergeCheckResponseIntoCurrentValues(clear, RemoteConfigHelper.DownloadedValuesIntoMap(pick.values));
+                    }
+                } catch (Exception ex) {
+                    failure[0] = ex;
+                }
+            }, "RC-Merger-" + i);
+            mergers[i].start();
+        }
+
+        for (int i = 0; i < READ_THREADS; i++) {
+            readers[i] = new Thread(() -> {
+                try {
+                    for (int j = 0; j < READ_OPS; j++) {
+                        countly.remoteConfig().getValue("k1");
+                        countly.remoteConfig().getValues();
+                        countly.remoteConfig().getAllValuesAndEnroll();
+                    }
+                } catch (Exception ex) {
+                    failure[0] = ex;
+                }
+            }, "RC-Reader-" + i);
+            readers[i].start();
+        }
+
+        for (Thread t : mergers) { t.join(); }
+        for (Thread t : readers) { t.join(); }
+
+        if (failure[0] != null) {
+            Assert.fail("Concurrency test failure: " + failure[0]);
+        }
+
+        // resulting map should not contain partially written entries 
+        Map<String, RCData> finalVals = countly.remoteConfig().getValues();
+        for (Map.Entry<String, RCData> e : finalVals.entrySet()) {
+            Assert.assertNotNull("Null RCData encountered for key=" + e.getKey(), e.getValue());
+        }
     }
 
     static void assertCValueCachedState(Map<String, RCData> rcValues, boolean valuesAreCached) {

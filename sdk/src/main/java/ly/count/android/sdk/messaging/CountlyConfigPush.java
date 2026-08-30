@@ -9,14 +9,23 @@ import ly.count.android.sdk.Countly;
 
 public class CountlyConfigPush {
     Application application;
-    Countly.CountlyMessagingMode mode;
     Countly.CountlyMessagingProvider provider;
     Set<String> allowedIntentClassNames = new HashSet<>();
     Set<String> allowedIntentPackageNames = new HashSet<>();
 
+    CountlyNotificationButtonURLHandler notificationButtonURLHandler;
+
+    /**
+     * @param application
+     * @param mode
+     * @deprecated use the other constructor
+     */
     public CountlyConfigPush(final Application application, Countly.CountlyMessagingMode mode) {
         this.application = application;
-        this.mode = mode;
+    }
+
+    public CountlyConfigPush(final Application application) {
+        this.application = application;
     }
 
     /**
@@ -50,6 +59,17 @@ public class CountlyConfigPush {
      */
     public synchronized CountlyConfigPush setAllowedIntentPackageNames(@NonNull List<String> allowedIntentPackageNames) {
         this.allowedIntentPackageNames = new HashSet<>(allowedIntentPackageNames);
+        return this;
+    }
+
+    /**
+     * set notification button URL handler
+     *
+     * @param notificationButtonURLHandler for handling notification button click
+     * @return Returns the same push config object for convenient linking
+     */
+    public synchronized CountlyConfigPush setNotificationButtonURLHandler(CountlyNotificationButtonURLHandler notificationButtonURLHandler) {
+        this.notificationButtonURLHandler = notificationButtonURLHandler;
         return this;
     }
 }

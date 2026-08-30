@@ -17,7 +17,11 @@ abstract class ModuleBase {
     ViewIdProvider viewIdProvider;
     ConfigurationProvider configProvider;
 
+    HealthTracker healthTracker;
+
     DeviceInfo deviceInfo;
+
+    PerformanceCounterCollector pcc;
 
     ModuleBase(@NonNull Countly cly, @NonNull CountlyConfig config) {
         _cly = cly;
@@ -30,8 +34,11 @@ abstract class ModuleBase {
         baseInfoProvider = config.baseInfoProvider;
         viewIdProvider = config.viewIdProvider;
         configProvider = config.configProvider;
+        healthTracker = config.healthTracker;
 
         deviceInfo = config.deviceInfo;
+
+        pcc = config.pcc;
     }
 
     void halt() {
@@ -49,7 +56,7 @@ abstract class ModuleBase {
     /**
      * Called manually by a countly call from the developer
      */
-    void onActivityStarted(Activity activity) {
+    void onActivityStarted(Activity activity, int updatedActivityCount) {
     }
 
     /**
@@ -58,37 +65,41 @@ abstract class ModuleBase {
     void onActivityStopped(int updatedActivityCount) {
     }
 
-    void callbackOnActivityCreated(Activity activity) {
-    }
-
-    void callbackOnActivityStarted(Activity activity) {
-    }
-
+    //void callbackOnActivityCreated(Activity activity) {
+    //}
+    //
+    //void callbackOnActivityStarted(Activity activity) {
+    //}
+    //
     void callbackOnActivityResumed(Activity activity) {
     }
 
-    void callbackOnActivityPaused(Activity activity) {
-    }
-
+    //
+    //void callbackOnActivityPaused(Activity activity) {
+    //}
+    //
     void callbackOnActivityStopped(Activity activity) {
     }
-
-    void callbackOnActivitySaveInstanceState(Activity activity) {
-    }
-
-    void callbackOnActivityDestroyed(Activity activity) {
-    }
+    //
+    //void callbackOnActivitySaveInstanceState(Activity activity) {
+    //}
+    //
+    //void callbackOnActivityDestroyed(Activity activity) {
+    //}
 
     //notify the SDK modules that the device ID has changed
-    void deviceIdChanged() {
+    void deviceIdChanged(boolean withoutMerge) {
     }
 
     //notify the SDK modules that consent was updated
     void onConsentChanged(@NonNull final List<String> consentChangeDelta, final boolean newConsent, @NonNull final ModuleConsent.ConsentChangeSource changeSource) {
     }
 
+    void consentWillChange(@NonNull List<String> consentThatWillChange, final boolean isConsentGiven) {
+    }
+
     //notify the SDK modules that internal configuration was updated
-    void sdkConfigurationChanged() {
+    void onSdkConfigurationChanged(@NonNull CountlyConfig config) {
 
     }
 

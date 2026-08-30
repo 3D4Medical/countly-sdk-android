@@ -1,3 +1,280 @@
+## 26.1.1
+* Added Content feature method `previewContent(String contentId)` (Experimental!).
+* Improved content display and refresh mechanics.
+
+* Mitigated an issue about health checks storage in explicit storage mode.
+
+## 26.1.0
+* Extended server configuration capabilities with server-controlled listing filters:
+  * Event filters (blacklist/whitelist) to control which events are recorded.
+  * User property filters (blacklist/whitelist) to control which user properties are recorded.
+  * Segmentation filters (blacklist/whitelist) to control which segmentation keys are recorded.
+  * Event-specific segmentation filters (blacklist/whitelist) to control segmentation keys per event.
+* Added support for Journey Trigger Events that trigger a content zone refresh when recorded.
+* Added a configurable user property cache limit through server configuration.
+
+* Mitigated an issue where closing surveys that were presented via journeys was triggering an exception.
+* Mitigated an issue where when a content started loading opening a new activity could have hide it.
+
+## 25.4.9
+* Added a new config option `disableViewRestartForManualRecording()` to disable auto close/restart behavior of manual views on app background/foreground actions.
+
+## 25.4.8
+* Mitigated an issue where push notifications were not shown when consent was not required and app was killed.
+
+## 25.4.7
+* Mitigated an issue where the navigation bar showed an unwanted shadow during content display.
+
+## 25.4.6
+* Improved content error handling and display mechanics.
+* Updated user properties caching mechanism according to sessions.
+
+## 25.4.5
+* Added a new config flag `setUseSerialExecutor(boolean useSerial)` for selecting immediate request executor type.
+* Added a new config option `setWebviewDisplayOption(WebViewDisplayOption)` to control how Content and Feedback Widgets are displayed. 
+  * `IMMERSIVE` mode (default): Full-screen display (except cutouts).
+  * `SAFE_AREA` mode: Omits status bar, navigation bar and cutouts when displaying webviews.
+* Added a new config option `disableGradualRequestCleaner()` to change request queue overflow behavior. When enabled, all overflowing requests are removed at once instead of in batches.
+* Added a new method `requestQueue().addCustomNetworkRequestHeaders(Map<String,String>)` for providing or overriding custom headers after init .
+
+* Mitigated a potential issue where Remote Config calls could have blocked the main UI thread processes.
+
+* Immediate requests now will be run by parallel executor instead of serial by default.
+
+## 25.4.4
+* Improved disk size calculation in crash reports.
+  
+* Added a new function "recordMetrics(metricsOverride)" to send a device metrics request, accessible through the requestQueue interface.
+* Added a new Consent option "metrics" for controlling "recordMetrics" method. (This has no effect on Session metrics.)
+* Added "setRequestTimeoutDuration(requestTimeoutDuration)" init config method to change request timeout duration in seconds.
+
+* Mitigated an issue displaying Content on API level 35 and above.
+
+## 25.4.3
+* Improved Health Check metric information.
+* Improved Content display mechanics.
+
+* Mitigated an issue that could have happened when navigating back from a Content.
+* Mitigated a persistency issue with configuration provided SBS and its initial state.
+* Mitigated an issue where SBS could have been fetched twice.
+
+## 25.4.2
+* Mitigated an issue where latest fetched behavior settings were replacing the current settings instead of merging.
+
+## 25.4.1
+* Improved request queue handling with a built-in backoff mechanism which is enabled by default.
+* Added "disableBackoffMechanism()" init config method to disable backoff behavior.
+* Added "disableSDKBehaviorSettingsUpdates()" init config method to disable server config updates.
+* Added fullscreen support for feedback widgets.
+* Extended the notification button URL handler to allow custom handling of URLs when notification buttons are clicked in the background.
+
+* Deprecated "presentFeedbackWidget(widgetInfo, context, closeButtonText, devCallback)", replaced with "presentFeedbackWidget(widgetInfo, context, devCallback)" in the feedbacks.
+
+## 25.4.0
+* ! Minor breaking change ! Removed Secure.ANDROID_ID usage in device id generation. The SDK now exclusively uses random UUIDs for device id generation.
+* ! Minor breaking change ! Server Configuration is now enabled by default. Changes made on SDK Manager > SDK Configuration on your server will affect SDK behavior directly.
+
+* Added a Content feature method "refreshContentZone" that does a manual refresh.
+* Extended server configuration capabilities of the SDK.
+* Added a config method to provide server config in the initialization "setSDKBehaviorSettings(String)".
+* Added a new interface "CountlyNotificationButtonURLHandler" to allow custom handling of URLs when notification buttons are clicked. Could be set by "CountlyConfigPush.setNotificationButtonURLHandler"
+
+* Mitigated an issue that caused PN message data collision if two message with same ID was received.
+
+* Removed the deprecated function "CountlyConfig.setIdMode(idMode)"
+
+* Deprecated the experimental configuration function enableServerConfiguration.
+
+## 25.1.1
+* Mitigated an issue where after closing a content, they were not being fetched again.
+
+## 25.1.0
+* Improved content size management of content blocks.
+
+* Mitigated an issue where, the action bar was overlapping with the content display.
+* Improved the custom CertificateTrustManager to handle domain-specific configurations by supporting hostname-aware checkServerTrusted calls.
+
+## 24.7.8
+* Added a config option to content (setZoneTimerInterval) to set content zone timer. (Experimental!)
+
+## 24.7.7
+* Mitigated an issue where an automatically closed autostopped view's duration could have increased when opening new views
+* Mitigated an issue where, on Android 35 and above, the navigation bar was overlapping with the content display.
+
+## 24.7.6
+* Added support for localization of content blocks.
+* Mitigated an issue where visibility could have been wrongly assigned if a view was closed while going to background. (Experimental!)
+* Fixed a bug where passing the global content callback was not possible.
+* Mitigated an issue related to content actions navigation.
+* Mitigated an issue that parsing internal content event segmentation.
+
+## 24.7.5
+* ! Minor breaking change ! All active views will now automatically stop when consent for "views" is revoked.
+
+* The Android SDK now supports Android 15 (API level 35)
+* The views will be stopped and restarted now while going to the background or foreground instead of resuming and pausing.
+* Added further intent redirection vulnarability checks.
+* Added new functions to ease the presenting the feedback widgets. Functions present the first matching feedback widget from the list.
+  * presentNPS(Context)
+  * presentNPS(Context, String)
+  * presentNPS(Context, String, FeedbackCallback)
+  * presentSurvey(Context)
+  * presentSurvey(Context, String)
+  * presentSurvey(Context, String, FeedbackCallback)
+  * presentRating(Context)
+  * presentRating(Context, String)
+  * presentRating(Context, String, FeedbackCallback)
+
+* Mitigated an issue where content communication was done twice.
+* Mititgated an issue where a segmentation key was removed if it included a list with an unsupported value instead of sanitizing.
+* Mitigated a concurrency issue while restarting stopped views.
+* Fixed an issue where SDK was not able to set experimental visibility flag correctly by adding additional foreground state capture.
+
+## 24.7.4
+* Disabled caching for webviews.
+* Expanded the flag (enablePreviousNameRecording) to add current view name as segmentation to custom events. (Experimental!)
+
+* Fixed an issue where the validation of the parameters during content retrieval was improper.
+* Mitigated an issue where a session could have started while the app was in the background when the device ID was changed (non-merge).
+* Mitigated an issue that density calculation was missing while resizing content.
+* Mitigated an issue where content fetching was enabled after initialization of the SDK.
+
+## 24.7.3
+* Automatic view pause/resumes are changed with stop/start for better data consistency.
+* Added the config interface 'experimental' to group experimental features.
+* Added a flag (enablePreviousNameRecording) to add previous event and view names as segmentation. (Experimental!)
+* Added a flag (enableVisibilityTracking) to add app visibility info to views and events. (Experimental!)
+* Added Content feature methods:
+  * enterContentZone, to start Content checks (Experimental!)
+  * exitContentZone, to stop Content checks (Experimental!)
+
+## 24.7.2
+* Mitigated an issue in the upload plugin that prevented the upload of a symbol file
+
+## 24.7.1
+* ! Minor breaking change ! Unsupported types for user properties will now be omitted, they won't be converted to strings.
+
+* Added support for mixed type of immutable lists, arrays to client given segmentations and user properties.
+* Added array, list and JSONArray support to the user properties.
+
+* Mitigated issues where:
+  * session was ending with device ID change without merge, when consent was not required and manual session control was enabled.
+  * session was not starting after device ID change without merge, when consent was not required and automatic sessions were enabled.
+
+## 24.7.0
+* ! Minor breaking change ! User properties will now be automatically saved under the following conditions:
+  * When an event is recorded
+  * During an internal timer tick
+  * Upon flushing the event queue
+ 
+* Added support for array, List and JSONArray to all user given segmentations. They will support only mutable and ummutable versions of the primitive types. Which are:
+  * String, Integer, int, Boolean, bool, Float, float, Double, double, Long, long
+  * Keep in mind that float array will be converted to the double array by the JSONArray
+
+* Mitigated an issue where remote config values caching was changing by device id change, not anymore. It is linked to the configuration "enableRemoteConfigValueCaching" now.
+* Mitigated an issue related to the device ID by creating an internal migration.
+* Resolved a problem where revoked consents were sent after changes without merging.
+* Fixed a bug that caused the device ID to be incorrectly set after changes with merging.
+* Mitigated an issue where on consent revoke, remote config values were cleared, not anymore.
+
+* Change device id with merge not reporting session duration anymore.
+
+## 24.4.1
+* ! Minor breaking change ! Mitigated an issue where internal SDK limits did not apply
+
+* Added support for Feedback Widget terms and conditions
+* Added a new function "setID(newDeviceId)" which internally handles merge/non-merge selection while changing the device ID
+
+* Mitigated an issue where the session duration could have been calculated wrongly after a device ID change without merge
+* Mitigated an issue where a session could have continued after a device ID change without merge
+
+## 24.4.0
+* ! Minor breaking change ! If a manual session is already started, it will not be possible to call "BeginSession" without stopping the previous one 
+* ! Minor breaking change ! If a manual session has not been started, it will not be possible to call "UpdateSession"
+* ! Minor breaking change ! If a manual session has not been started, it will not be possible to call "EndSession"
+* ! Minor breaking change ! Setting for enabling/disabling for native crash dumps will be always enabled
+
+* Added an extended way of crash filtering
+* Added SDK internal limits configuration interface
+
+* Deprecated the following calls from "CountlyConfig":
+  * "setMaxSegmentationValues(maxSegmentationValues)" instead use "sdkInternalLimits.setMaxSegmentationValues(maxSegmentationValues)"
+  * "setMaxBreadcrumbCount(maxBreadcrumbCount)" instead use "sdkInternalLimits.setMaxBreadcrumbCount(maxBreadcrumbCount)"
+  * "setCrashFilterCallback(crashFilterCallback)" instead use "crashes.setGlobalCrashFilterCallback(globalCrashFilterCallback)"
+  * "enableCrashReporting()" instead use "crashes.enableCrashReporting()"
+  * "setCustomCrashSegment(crashSegmentation)" instead use "crashes.setCustomCrashSegmentation(crashSegmentation)"
+  * "setRecordAllThreadsWithCrash()" instead use "crashes.enableRecordAllThreadsWithCrash()"
+  * "checkForNativeCrashDumps(checkForDumps)", it will be removed in the future, there is no replacement
+
+## 24.1.1
+* Added a new metric for detecting whether or not a device has a hinge
+
+## 24.1.0
+* ! Minor breaking change ! Tracking of foreground and background reporting for APM is now disabled by default
+  
+* Added a way to enable tracking of foreground and background reporting for APM
+
+* Fixed a bug where sending a local picture with checksum was not possible
+  
+* Deprecated the following calls from "Apm" interface:
+    * "triggerBackground"
+    * "triggerForeground"
+* Deprecated following functions from "CountlyConfig":
+    * "setRecordAppStartTime(recordAppStartTime)" instead use "apm.enableAppStartTimeTracking()"
+    * "setAppStartTimestampOverride(appStartTimestampOverride)" instead use "apm.setAppStartTimestampOverride(appStartTimestampOverride)"
+    * "enableManualAppLoadedTrigger()" instead use "apm.enableManualAppLoadedTrigger()"
+    * "enableManualForegroundBackgroundTriggerAPM()" will be deleted in the future
+
+## 23.12.0
+* Mitigated a rare issue related to handling request headers
+* Added 'addSegmentationToViewWithID' method for adding segmentation to an ongoing view
+* Added 'addSegmentationToViewWithName' method for adding segmentation to an ongoing view
+  
+## 23.8.4
+* Mitigated an issue where the device ID was changed after exiting an AB experiment
+
+## 23.8.3
+* Added a config method to set a time limit after which the requests would be removed if not sent to the server: 'setRequestDropAgeHours'
+* Added a call to enroll users to A/B tests when getting a remote config value: 'getValueAndEnroll'
+* Added a call to enroll users to A/B tests when getting all remote config values: 'getAllValuesAndEnroll'
+* Adding app version to every request
+
+* Fixed crash for SDK34 BroadcastReceivers, now declared broadcast receiver not exported if API is 34 and up.
+
+* Mitigated an issue where users could not enroll to an A/B tests if enrollment request has failed
+* Mitigated an issue where users could not exit from A/B tests if removal request has failed
+
+## 23.8.2
+* Fixed APM bug where automatic foreground, background tracking would track wrong if the SDK was not initialized while the app was not in the foreground
+
+## 23.8.1
+* Adding an additional testing call for retrieving AB test experiment information
+
+## 23.8.0
+* ! Minor breaking change ! Manual view recording calls are now ignored when in automatic view recording mode.
+* ! Minor breaking change ! If a manual session is already started, it will not be possible to call "BeginSession" without stopping the previous one 
+* ! Minor breaking change ! If a manual session has not been started, it will not be possible to call "UpdateSession"
+* ! Minor breaking change ! If a manual session has not been started, it will not be possible to call "EndSession"
+* ! Minor breaking change ! If Application class is provided, the SDK will use the Application Activity lifecycle callbacks to react to "onStart", "onStop" and "onConfigurationChanged" callbacks. The manual calls will be ignored.
+
+* Adding remaining request queue size information to every request
+* Adding SDK health check requests after init
+* Added protection for updating the push token. The same value can't be sent within 10 minutes it was sent last time.
+* View duration moved from segmentation to the event body
+* Added support for recording multiple views at the same time
+* First view flag is now reset when a session ends and not when a session starts
+
+* Push messaging mode is not reported anymore. Related calls have been deprecated.
+* Deprecated the following calls:
+  * Countly.sharedInstance().views().recordView(viewName)
+  * Countly.sharedInstance().views().recordView(viewName, viewSegmentation)
+  * Countly.sharedInstance().views().isAutomaticViewTrackingEnabled()
+
+* Deprecated the init time configuration of 'setViewTracking(enable)'. Introduced replacement 'enableAutomaticViewTracking()'
+* Deprecated the init time configuration of 'setAutoTrackingUseShortName(enable)'. Introduced replacement 'enableAutomaticViewShortNames()'
+* Deprecated the init time configuration of 'setAutomaticViewSegmentation(segmentation)'. Introduced replacement 'setGlobalViewSegmentation(segmentation)'
+* Deprecated the init time configuration of 'setAutoTrackingExceptions(exceptions)'. Introduced replacement 'setAutomaticViewTrackingExclusions(exclusions)'
+
 ## 23.6.0
 * !! Major breaking change !! Automatically downloaded remote config values will no longer be automatically enrolled in their AB tests.
 * ! Minor breaking change ! Remote config will now return previously downloaded values when remote-config consent is not given

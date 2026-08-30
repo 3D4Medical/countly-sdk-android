@@ -24,15 +24,22 @@ package ly.count.android.sdk;
 import android.content.Context;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
-import java.time.OffsetDateTime;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 /**
  * ConnectionQueue queues session and event data and periodically sends that data to
@@ -45,12 +52,18 @@ import javax.net.ssl.TrustManager;
  * of this bug in dexmaker: https://code.google.com/p/dexmaker/issues/detail?id=34
  */
 class ConnectionQueue implements RequestQueueProvider {
+    static final String GLOBAL_RC_CALLBACK = "global_request_callback";
     private ExecutorService executor_;
     private Context context_;
     private Future<?> connectionProcessorFuture_;
     private DeviceIdProvider deviceIdProvider_;
     private SSLContext sslContext_;
+    private final ScheduledExecutorService backoffScheduler_ = Executors.newSingleThreadScheduledExecutor();
+    private final AtomicBoolean backoff_ = new AtomicBoolean(false);
+
     BaseInfoProvider baseInfoProvider;
+    HealthTracker healthTracker;
+    public PerformanceCounterCollector pcc;
 
     private Map<String, String> requestHeaderCustomValues;
     Map<String, String> metricOverride = null;
@@ -61,8 +74,10 @@ class ConnectionQueue implements RequestQueueProvider {
     protected DeviceInfo deviceInfo = null;//todo ?remove in the future?
     StorageProvider storageProvider;
     ConfigurationProvider configProvider;
-
     RequestInfoProvider requestInfoProvider;
+    private final Map<String, InternalRequestCallback> internalRequestCallbacks = new ConcurrentHashMap<>();
+    // Using CopyOnWriteArrayList for thread safety - allows iteration while modifications may occur from other threads
+    private final List<Runnable> internalGlobalRequestCallbackActions = new CopyOnWriteArrayList<>();
 
     void setBaseInfoProvider(BaseInfoProvider bip) {
         baseInfoProvider = bip;
@@ -82,6 +97,25 @@ class ConnectionQueue implements RequestQueueProvider {
 
     void setContext(final Context context) {
         context_ = context;
+    }
+
+    public ConnectionQueue() {
+        // Register the global callback that executes all registered actions when the request queue finishes processing
+        internalRequestCallbacks.put(GLOBAL_RC_CALLBACK, new InternalRequestCallback() {
+            @Override public void onRQFinished() {
+                // Execute each registered action with try-catch to prevent one failing action from blocking others
+                for (Runnable r : internalGlobalRequestCallbackActions) {
+                    try {
+                        r.run();
+                    } catch (Exception e) {
+                        if (L != null) {
+                            L.e("[ConnectionQueue] Exception while executing global request callback action: " + e.getMessage());
+                        }
+                    }
+                }
+                flushInternalGlobalRequestCallbackActions();
+            }
+        });
     }
 
     void setupSSLContext() {
@@ -127,6 +161,15 @@ class ConnectionQueue implements RequestQueueProvider {
      * @throws IllegalStateException if context, app key, store, or server URL have not been set
      */
     boolean checkInternalState() {
+        //todo enable later
+        //assert context_ != null;
+        //assert baseInfoProvider.getAppKey() != null;
+        //assert baseInfoProvider.getAppKey().length() != 0;
+        //assert baseInfoProvider.getServerURL() != null;
+        //assert UtilsNetworking.isValidURL(baseInfoProvider.getServerURL());
+        //assert storageProvider != null;
+        //assert Countly.publicKeyPinCertificates != null && baseInfoProvider.getServerURL().startsWith("https");
+
         if (context_ == null) {
             if (L != null) {
                 L.e("[Connection Queue] context has not been set");
@@ -172,28 +215,80 @@ class ConnectionQueue implements RequestQueueProvider {
         }
         L.d("[Connection Queue] beginSession");
 
-        boolean dataAvailable = false;//will only send data if there is something valuable to send
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.sessions)) {
+            L.d("[Connection Queue] request ignored, 'sessions' consent not given");
+            return;
+        }
+
         String data = prepareCommonRequestData();
 
-        if (consentProvider.getConsent(Countly.CountlyFeatureNames.sessions)) {
-            //add session data if consent given
-            data += "&begin_session=1"
-                + "&metrics=" + preparedMetrics;//can be only sent with begin session
+        //add session data if consent given
+        data += "&begin_session=1"
+            + "&metrics=" + preparedMetrics;//can be only sent with begin session
 
+        if (configProvider.getLocationTrackingEnabled()) {
             String locationData = prepareLocationData(locationDisabled, locationCountryCode, locationCity, locationGpsCoordinates, locationIpAddress);
             if (!locationData.isEmpty()) {
                 data += locationData;
             }
-
-            dataAvailable = true;
         }
 
         Countly.sharedInstance().isBeginSessionSent = true;
 
-        if (dataAvailable) {
-            addRequestToQueue(data, false);
-            tick();
+        addRequestToQueue(data, false, null);
+        tick();
+    }
+
+    /**
+     * Enrolls the user for given keys
+     *
+     * @throws IllegalStateException if context, app key, store, or server URL have not been set
+     */
+    public void enrollToKeys(@NonNull String[] keys) {
+        if (!checkInternalState()) {
+            return;
         }
+        L.d("[Connection Queue] enrollToKeys");
+
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.remoteConfig)) {
+            L.d("[Connection Queue] request ignored, 'remoteConfig' consent not given");
+            return;
+        }
+
+        String data = prepareCommonRequestDataShort()
+            + "&method=ab"
+            + "&keys=" + UtilsNetworking.encodedArrayBuilder(keys)
+            + "&new_end_point=/o/sdk";
+
+        addRequestToQueue(data, false, null);
+        tick();
+    }
+
+    /**
+     * Exits/removes the user for given keys from A/B tests
+     *
+     * @throws IllegalStateException if context, app key, store, or server URL have not been set
+     */
+    public void exitForKeys(@NonNull String[] keys) {
+        if (!checkInternalState()) {
+            return;
+        }
+        L.d("[Connection Queue] exitForKeys");
+
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.remoteConfig)) {
+            L.d("[Connection Queue] request ignored, 'remoteConfig' consent not given");
+            return;
+        }
+
+        String data = prepareCommonRequestDataShort()
+            + "&method=ab_opt_out";
+
+        if (keys.length > 0) { // exits all otherwise
+            data += "&keys=" + UtilsNetworking.encodedArrayBuilder(keys);
+        }
+
+        addRequestToQueue(data, false, null);
+        tick();
     }
 
     /**
@@ -209,42 +304,35 @@ class ConnectionQueue implements RequestQueueProvider {
         }
         L.d("[Connection Queue] updateSession");
 
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.sessions)) {
+            L.d("[Connection Queue] request ignored, 'sessions' consent not given");
+            return;
+        }
+
         if (duration > 0) {
-            boolean dataAvailable = false;//will only send data if there is something valuable to send
             String data = prepareCommonRequestData();
+            data += "&session_duration=" + duration;
 
-            if (consentProvider.getConsent(Countly.CountlyFeatureNames.sessions)) {
-                data += "&session_duration=" + duration;
-                dataAvailable = true;
-            }
-
-            if (dataAvailable) {
-                addRequestToQueue(data, false);
-                tick();
-            }
+            addRequestToQueue(data, false, null);
+            tick();
         }
     }
 
-    public void changeDeviceId(String deviceId, final int duration) {
+    public void changeDeviceId(String deviceId, String oldDeviceId) {
         if (!checkInternalState()) {
             return;
         }
         L.d("[Connection Queue] changeDeviceId");
 
-        String data = prepareCommonRequestData();
+        String data = prepareCommonRequestData(deviceId);
 
-        if (consentProvider.getConsent(Countly.CountlyFeatureNames.sessions)) {
-            data += "&session_duration=" + duration;
-        }
+        data += "&old_device_id=" + UtilsNetworking.urlEncodeString(oldDeviceId);
 
-        // !!!!! THIS SHOULD ALWAYS BE ADDED AS THE LAST FIELD, OTHERWISE MERGING BREAKS !!!!!
-        data += "&device_id=" + UtilsNetworking.urlEncodeString(deviceId);
-
-        addRequestToQueue(data, false);
+        addRequestToQueue(data, false, null);
         tick();
     }
 
-    public void tokenSession(String token, Countly.CountlyMessagingMode mode, Countly.CountlyMessagingProvider provider) {
+    public void tokenSession(String token, Countly.CountlyMessagingProvider provider) {
         if (!checkInternalState()) {
             return;
         }
@@ -259,7 +347,6 @@ class ConnectionQueue implements RequestQueueProvider {
             + "&token_session=1"
             + "&android_token=" + UtilsNetworking.urlEncodeString(token)
             + "&token_provider=" + provider
-            + "&test_mode=" + (mode == Countly.CountlyMessagingMode.TEST ? 2 : 0)
             + "&locale=" + UtilsNetworking.urlEncodeString(deviceInfo.mp.getLocale());
 
         L.d("[Connection Queue] Waiting for 10 seconds before adding token request to queue");
@@ -270,7 +357,7 @@ class ConnectionQueue implements RequestQueueProvider {
             @Override
             public void run() {
                 L.d("[Connection Queue] Finished waiting 10 seconds adding token request");
-                addRequestToQueue(data, false);
+                addRequestToQueue(data, false, null);
                 tick();
             }
         }, 10, TimeUnit.SECONDS);
@@ -284,36 +371,20 @@ class ConnectionQueue implements RequestQueueProvider {
      * @throws IllegalStateException if context, app key, store, or server URL have not been set
      */
     public void endSession(final int duration) {
-        endSession(duration, null);
-    }
-
-    public void endSession(final int duration, String deviceIdOverride) {
         if (!checkInternalState()) {
             return;
         }
         L.d("[Connection Queue] endSession");
 
-        boolean dataAvailable = false;//will only send data if there is something valuable to send
         String data = prepareCommonRequestData();
 
-        if (consentProvider.getConsent(Countly.CountlyFeatureNames.sessions)) {
-            data += "&end_session=1";
-            if (duration > 0) {
-                data += "&session_duration=" + duration;
-            }
-            dataAvailable = true;
+        data += "&end_session=1";
+        if (duration > 0) {
+            data += "&session_duration=" + duration;
         }
 
-        if (deviceIdOverride != null && consentProvider.anyConsentGiven()) {
-            //if no consent is given, device ID override is not sent
-            data += "&override_id=" + UtilsNetworking.urlEncodeString(deviceIdOverride);
-            dataAvailable = true;
-        }
-
-        if (dataAvailable) {
-            addRequestToQueue(data, false);
-            tick();
-        }
+        addRequestToQueue(data, false, null);
+        tick();
     }
 
     /**
@@ -329,7 +400,7 @@ class ConnectionQueue implements RequestQueueProvider {
 
         data += prepareLocationData(locationDisabled, locationCountryCode, locationCity, locationGpsCoordinates, locationIpAddress);
 
-        addRequestToQueue(data, false);
+        addRequestToQueue(data, false, null);
 
         tick();
     }
@@ -346,19 +417,12 @@ class ConnectionQueue implements RequestQueueProvider {
         L.d("[Connection Queue] sendUserData");
 
         if (!consentProvider.getConsent(Countly.CountlyFeatureNames.users)) {
-            L.d("[Connection Queue] request ignored, 'user' consent not given");
+            L.d("[Connection Queue] request ignored, 'users' consent not given");
             return;
         }
-
-        if (userdata.equals("")) {
-            L.d("[Connection Queue] No user data to send, skipping");
-            return;
-        }
-
-        moduleRequestQueue.sendEventsIfNeeded(true); // flush events before sending user details //todo this should be moved to the user profile modile after removing the static user profile implementation
 
         String data = prepareCommonRequestData() + userdata;
-        addRequestToQueue(data, false);
+        addRequestToQueue(data, false, null);
         tick();
     }
 
@@ -381,7 +445,7 @@ class ConnectionQueue implements RequestQueueProvider {
         String param = "&aid=" + UtilsNetworking.urlEncodeString(attributionObj);
 
         String data = prepareCommonRequestData() + param;
-        addRequestToQueue(data, false);
+        addRequestToQueue(data, false, null);
 
         tick();
     }
@@ -405,7 +469,7 @@ class ConnectionQueue implements RequestQueueProvider {
         String res = "&attribution_data=" + UtilsNetworking.urlEncodeString(attributionData);
 
         String data = prepareCommonRequestData() + res;
-        addRequestToQueue(data, false);
+        addRequestToQueue(data, false, null);
 
         tick();
     }
@@ -436,7 +500,7 @@ class ConnectionQueue implements RequestQueueProvider {
         }
 
         String data = prepareCommonRequestData() + res;
-        addRequestToQueue(data, false);
+        addRequestToQueue(data, false, null);
 
         tick();
     }
@@ -461,7 +525,7 @@ class ConnectionQueue implements RequestQueueProvider {
             + "&crash=" + UtilsNetworking.urlEncodeString(crashData);
 
         //in case of a fatal crash, write it in sync to shared preferences
-        addRequestToQueue(data, !nonFatalCrash);
+        addRequestToQueue(data, !nonFatalCrash, null);
 
         tick();
     }
@@ -485,6 +549,9 @@ class ConnectionQueue implements RequestQueueProvider {
         }
 
         StringBuilder data = new StringBuilder(prepareCommonRequestData());
+
+        data.append("&dr=1");
+
         for (Map.Entry<String, String> entry : requestData.entrySet()) {
             if (data.length() > 0) {
                 data.append("&");
@@ -495,7 +562,18 @@ class ConnectionQueue implements RequestQueueProvider {
             ));
         }
 
-        addRequestToQueue(data.toString(), false);
+        addRequestToQueue(data.toString(), false, null);
+        tick();
+    }
+
+    @Override
+    public void sendMetricsRequest(@NonNull String preparedMetrics) {
+        if (!checkInternalState()) {
+            return;
+        }
+
+        L.d("[ConnectionQueue] sendMetricsRequest");
+        addRequestToQueue(prepareCommonRequestData() + "&metrics=" + preparedMetrics, false, null);
         tick();
     }
 
@@ -506,6 +584,17 @@ class ConnectionQueue implements RequestQueueProvider {
      * @throws IllegalStateException if context, app key, store, or server URL have not been set
      */
     public void recordEvents(final String events) {
+        recordEvents(events, null);
+    }
+
+    /**
+     * Records the specified events and sends them to the server.
+     *
+     * @param events URL-encoded JSON string of event data
+     * @param callback InternalRequestCallback to be called when request is finished
+     * @throws IllegalStateException if context, app key, store, or server URL have not been set
+     */
+    public void recordEvents(final String events, InternalRequestCallback callback) {
         if (!checkInternalState()) {
             return;
         }
@@ -518,7 +607,7 @@ class ConnectionQueue implements RequestQueueProvider {
         final String data = prepareCommonRequestData()
             + "&events=" + events;
 
-        addRequestToQueue(data, false);
+        addRequestToQueue(data, false, callback);
         tick();
     }
 
@@ -531,7 +620,7 @@ class ConnectionQueue implements RequestQueueProvider {
         final String data = prepareCommonRequestData()
             + "&consent=" + UtilsNetworking.urlEncodeString(formattedConsentChanges);
 
-        addRequestToQueue(data, false);
+        addRequestToQueue(data, false, null);
 
         tick();
     }
@@ -558,7 +647,7 @@ class ConnectionQueue implements RequestQueueProvider {
             + "&count=1"
             + "&apm=" + UtilsNetworking.urlEncodeString(apmData);
 
-        addRequestToQueue(data, false);
+        addRequestToQueue(data, false, null);
 
         tick();
     }
@@ -586,7 +675,7 @@ class ConnectionQueue implements RequestQueueProvider {
             + "&count=1"
             + "&apm=" + UtilsNetworking.urlEncodeString(apmData);
 
-        addRequestToQueue(data, false);
+        addRequestToQueue(data, false, null);
 
         tick();
     }
@@ -599,7 +688,7 @@ class ConnectionQueue implements RequestQueueProvider {
         L.d("[Connection Queue] sendAPMAppStart");
 
         if (!consentProvider.getConsent(Countly.CountlyFeatureNames.apm)) {
-            L.d("[Connection Queue] request ignored, consent not given");
+            L.d("[Connection Queue] request ignored, 'apm' consent not given");
             return;
         }
         //https://abc.count.ly/i?app_key=xyz&device_id=pts911&apm={"type":"device","name":"app_start","apm_metrics":{"duration": 15000}, "stz": 1584698900, "etz": 1584699900}
@@ -611,7 +700,7 @@ class ConnectionQueue implements RequestQueueProvider {
             + "&count=1"
             + "&apm=" + UtilsNetworking.urlEncodeString(apmData);
 
-        addRequestToQueue(data, false);
+        addRequestToQueue(data, false, null);
 
         tick();
     }
@@ -636,30 +725,45 @@ class ConnectionQueue implements RequestQueueProvider {
             + "&count=1"
             + "&apm=" + UtilsNetworking.urlEncodeString(apmData);
 
-        addRequestToQueue(data, false);
+        addRequestToQueue(data, false, null);
 
         tick();
     }
 
+    @NonNull
     String prepareCommonRequestData() {
-        UtilsTime.Instant instant = UtilsTime.getCurrentInstant();
-
-        return "app_key=" + UtilsNetworking.urlEncodeString(baseInfoProvider.getAppKey())
-            + "&timestamp=" + instant.timestampMs
-            + "&hour=" + instant.hour
-            + "&dow=" + instant.dow
-            + "&tz=" + deviceInfo.mp.getTimezoneOffset()
-            + "&sdk_version=" + Countly.sharedInstance().COUNTLY_SDK_VERSION_STRING
-            + "&sdk_name=" + Countly.sharedInstance().COUNTLY_SDK_NAME;
+        return prepareCommonRequestData(deviceIdProvider_.getDeviceId());
     }
 
-    String prepareCommonRequestDataShort() {
+    @NonNull
+    String prepareCommonRequestData(@NonNull String deviceId) {
         UtilsTime.Instant instant = UtilsTime.getCurrentInstant();
 
+        return prepareCommonRequestDataShort(instant, deviceId)
+            + "&hour=" + instant.hour
+            + "&dow=" + instant.dow
+            + "&tz=" + deviceInfo.mp.getTimezoneOffset();
+    }
+
+    @NonNull
+    String prepareCommonRequestDataShort() {
+        UtilsTime.Instant instant = UtilsTime.getCurrentInstant();
+        return prepareCommonRequestDataShort(instant);
+    }
+
+    @NonNull
+    String prepareCommonRequestDataShort(@NonNull UtilsTime.Instant instant) {
+        return prepareCommonRequestDataShort(instant, deviceIdProvider_.getDeviceId());
+    }
+
+    @NonNull
+    String prepareCommonRequestDataShort(@NonNull UtilsTime.Instant instant, @NonNull String deviceId) {
         return "app_key=" + UtilsNetworking.urlEncodeString(baseInfoProvider.getAppKey())
+            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceId)
             + "&timestamp=" + instant.timestampMs
             + "&sdk_version=" + Countly.sharedInstance().COUNTLY_SDK_VERSION_STRING
-            + "&sdk_name=" + Countly.sharedInstance().COUNTLY_SDK_NAME;
+            + "&sdk_name=" + Countly.sharedInstance().COUNTLY_SDK_NAME
+            + "&av=" + UtilsNetworking.urlEncodeString(deviceInfo.getAppVersionWithOverride(context_, metricOverride));
     }
 
     private String prepareLocationData(boolean locationDisabled, String locationCountryCode, String locationCity, String locationGpsCoordinates, String locationIpAddress) {
@@ -694,10 +798,7 @@ class ConnectionQueue implements RequestQueueProvider {
     }
 
     public String prepareRemoteConfigRequestLegacy(@Nullable String keysInclude, @Nullable String keysExclude, @NonNull String preparedMetrics) {
-        String data = prepareCommonRequestData()
-            + "&method=fetch_remote_config"
-            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId());
-
+        String data = prepareCommonRequestData() + "&method=fetch_remote_config";
         if (consentProvider.getConsent(Countly.CountlyFeatureNames.sessions)) {
             //add session data if consent given
             data += "&metrics=" + preparedMetrics;
@@ -713,11 +814,8 @@ class ConnectionQueue implements RequestQueueProvider {
         return data;
     }
 
-    public String prepareRemoteConfigRequest(@Nullable String keysInclude, @Nullable String keysExclude, @NonNull String preparedMetrics) {
-        String data = prepareCommonRequestData()
-            + "&method=rc"
-            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId());
-
+    public String prepareRemoteConfigRequest(@Nullable String keysInclude, @Nullable String keysExclude, @NonNull String preparedMetrics, boolean autoEnroll) {
+        String data = prepareCommonRequestData() + "&method=rc";
         if (consentProvider.getConsent(Countly.CountlyFeatureNames.sessions)) {
             //add session data if consent given
             data += "&metrics=" + preparedMetrics;
@@ -730,24 +828,9 @@ class ConnectionQueue implements RequestQueueProvider {
             data += "&omit_keys=" + UtilsNetworking.urlEncodeString(keysExclude);
         }
 
-        return data;
-    }
-
-    public String prepareEnrollmentParameters(@NonNull String[] keys) {
-        String data = "method=ab"
-            + "&keys=" + UtilsNetworking.encodedArrayBuilder(keys)
-            + "&app_key=" + UtilsNetworking.urlEncodeString(baseInfoProvider.getAppKey())
-            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId());
-        return data;
-    }
-
-    public String prepareRemovalParameters(@NonNull String[] keys) {
-        String data = "method=ab_opt_out"
-            + "&app_key=" + UtilsNetworking.urlEncodeString(baseInfoProvider.getAppKey())
-            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId());
-
-        if (keys.length > 0) {
-            data += "&keys=" + UtilsNetworking.encodedArrayBuilder(keys);
+        // if auto enroll was enabled add oi=1 to the request
+        if (autoEnroll) {
+            data += "&oi=1";
         }
 
         return data;
@@ -755,22 +838,28 @@ class ConnectionQueue implements RequestQueueProvider {
 
     /**
      * To fetch all variants from the server. Something like this should be formed: method=ab_fetch_variants&app_key="APP_KEY"&device_id=DEVICE_ID
-     * API end point for this is /i/sdk
+     * API end point for this is /i/sdk (also o/sdk)
      *
      * @return
      */
     public String prepareFetchAllVariants() {
-        String data = "method=ab_fetch_variants"
-            + "&app_key=" + UtilsNetworking.urlEncodeString(baseInfoProvider.getAppKey())
-            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId());
+        return prepareCommonRequestDataShort() + "&method=ab_fetch_variants";
+    }
 
-        return data;
+    /**
+     * To fetch all experiments from the server. Something like this should be formed: method=ab_fetch_experiments&app_key="APP_KEY"&device_id=DEVICE_ID
+     * Provides detailed experiment and variant information
+     * API end point for this is /o/sdk
+     *
+     * @return
+     */
+    public String prepareFetchAllExperiments() {
+        return prepareCommonRequestDataShort() + "&method=ab_fetch_experiments";
     }
 
     public String prepareEnrollVariant(String key, String variant) {
-        String data = "method=ab_enroll_variant"
-            + "&app_key=" + UtilsNetworking.urlEncodeString(baseInfoProvider.getAppKey())
-            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId())
+        String data = prepareCommonRequestDataShort()
+            + "&method=ab_enroll_variant"
             + "&key=" + UtilsNetworking.urlEncodeString(key)
             + "&variant=" + UtilsNetworking.urlEncodeString(variant);
 
@@ -778,26 +867,47 @@ class ConnectionQueue implements RequestQueueProvider {
     }
 
     public String prepareRatingWidgetRequest(String widgetId) {
-        String data = prepareCommonRequestData()
-            + "&widget_id=" + UtilsNetworking.urlEncodeString(widgetId)
-            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId());
-        return data;
+        return prepareCommonRequestData() + "&widget_id=" + UtilsNetworking.urlEncodeString(widgetId);
     }
 
     public String prepareFeedbackListRequest() {
-        String data = prepareCommonRequestData()
-            + "&method=feedback"
-            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId());
+        return prepareCommonRequestData() + "&method=feedback";
+    }
 
-        return data;
+    public String prepareHealthCheckRequest(String preparedMetrics) {
+        return prepareCommonRequestData() + "&metrics=" + preparedMetrics;
+    }
+
+    public String prepareFetchContents(int portraitWidth, int portraitHeight, int landscapeWidth, int landscapeHeight, String[] categories, String language, String deviceType, @Nullable String contentId) {
+
+        JSONObject json = new JSONObject();
+        try {
+            JSONObject landscapeJson = new JSONObject();
+            landscapeJson.put("w", landscapeWidth);
+            landscapeJson.put("h", landscapeHeight);
+
+            JSONObject portraitJson = new JSONObject();
+            portraitJson.put("w", portraitWidth);
+            portraitJson.put("h", portraitHeight);
+
+            json.put("l", landscapeJson);
+            json.put("p", portraitJson);
+        } catch (JSONException e) {
+            L.e("Error while preparing fetch contents request");
+        }
+
+        String request = prepareCommonRequestData() + "&method=queue" + "&category=" + Arrays.asList(categories) + "&resolution=" + UtilsNetworking.urlEncodeString(json.toString()) + "&la=" + language + "&dt=" + deviceType;
+
+        if (contentId != null) {
+            request += "&content_id=" + UtilsNetworking.urlEncodeString(contentId) + "&preview=true";
+        }
+
+        return request;
     }
 
     @Override
     public String prepareServerConfigRequest() {
-        String data = prepareCommonRequestDataShort()
-            + "&method=sc"
-            + "&device_id=" + UtilsNetworking.urlEncodeString(deviceIdProvider_.getDeviceId());
-        return data;
+        return prepareCommonRequestDataShort() + "&method=sc";
     }
 
     /**
@@ -805,6 +915,9 @@ class ConnectionQueue implements RequestQueueProvider {
      */
     void ensureExecutor() {
         if (executor_ == null) {
+            if (L != null) {
+                L.v("[ConnectionQueue] ensureExecutor, Creating new executor");
+            }
             executor_ = Executors.newSingleThreadExecutor();
         }
     }
@@ -814,26 +927,58 @@ class ConnectionQueue implements RequestQueueProvider {
      * process the local connection queue data.
      * Does nothing if there is connection queue data or if a ConnectionProcessor
      * is already running.
-     *
+     * <br>
      * Should only be called if SDK is initialized
      */
     public void tick() {
-        L.v("[Connection Queue] tick, Not empty:[" + !isRequestQueueEmpty() + "], Has processor:[" + (connectionProcessorFuture_ == null) + "], Done or null:[" + (connectionProcessorFuture_ == null
-            || connectionProcessorFuture_.isDone()) + "]");
+        //todo enable later
+        //assert storageProvider != null;
+        if (backoff_.get()) {
+            L.i("[ConnectionQueue] tick, currently backed off, skipping tick");
+            return;
+        }
+
+        boolean rqEmpty = isRequestQueueEmpty(); // this is a heavy operation, do it only once. Why heavy? reading storage
+        boolean cpDoneIfOngoing = connectionProcessorFuture_ != null && connectionProcessorFuture_.isDone();
+        L.v("[ConnectionQueue] tick, IsRQEmpty:[" + rqEmpty + "], HasOngoingProcess:[" + (connectionProcessorFuture_ == null) + "], OngoingProcess_Done:[" + cpDoneIfOngoing + "]");
 
         if (!Countly.sharedInstance().isInitialized()) {
+            L.e("[ConnectionQueue] tick, SDK is not initialized");
             //attempting to tick when the SDK is not initialized
             return;
         }
 
-        if (!isRequestQueueEmpty() && (connectionProcessorFuture_ == null || connectionProcessorFuture_.isDone())) {
+        if (!rqEmpty && (connectionProcessorFuture_ == null || cpDoneIfOngoing)) {
+            L.d("[ConnectionQueue] tick, Starting ConnectionProcessor");
             ensureExecutor();
             connectionProcessorFuture_ = executor_.submit(createConnectionProcessor());
+        } else if (rqEmpty) {
+            // only fire callback when queue is genuinely empty
+            InternalRequestCallback globalCallback = internalRequestCallbacks.get(GLOBAL_RC_CALLBACK);
+            if (globalCallback != null) {
+                globalCallback.onRQFinished();
+            }
         }
     }
 
     public ConnectionProcessor createConnectionProcessor() {
-        return new ConnectionProcessor(baseInfoProvider.getServerURL(), storageProvider, deviceIdProvider_, configProvider, requestInfoProvider, sslContext_, requestHeaderCustomValues, L);
+
+        ConnectionProcessor cp = new ConnectionProcessor(baseInfoProvider.getServerURL(), storageProvider, deviceIdProvider_, configProvider, requestInfoProvider, sslContext_, requestHeaderCustomValues, L, healthTracker, new Runnable() {
+            @Override
+            public void run() {
+                L.d("[ConnectionQueue] createConnectionProcessor:run, backed off, countdown started for " + configProvider.getBOMDuration() + " seconds");
+                backoff_.set(true);
+                backoffScheduler_.schedule(new Runnable() {
+                    @Override public void run() {
+                        L.d("[ConnectionQueue] createConnectionProcessor:run, countdown finished, running tick in background thread");
+                        backoff_.set(false);
+                        tick();
+                    }
+                }, configProvider.getBOMDuration(), TimeUnit.SECONDS);
+            }
+        }, internalRequestCallbacks);
+        cp.pcc = pcc;
+        return cp;
     }
 
     public boolean queueContainsTemporaryIdItems() {
@@ -849,8 +994,52 @@ class ConnectionQueue implements RequestQueueProvider {
         return false;
     }
 
-    void addRequestToQueue(final @NonNull String requestData, final boolean writeInSync) {
-        storageProvider.addRequest(requestData, writeInSync);
+    /**
+     * Adds a request to the queue with an optional callback.
+     * <p>
+     * When a callback is provided:
+     * - A unique UUID is generated and stored with the callback in internalRequestCallbacks
+     * - The callback_id is appended to the request data
+     * - When the request completes (success, failure, or dropped), the callback is invoked and removed
+     *
+     * @param requestData The request data to queue
+     * @param writeInSync Whether to write synchronously (used for crash reports)
+     * @param callback Optional callback to be notified when the request completes. May be null.
+     */
+    void addRequestToQueue(final @NonNull String requestData, final boolean writeInSync, InternalRequestCallback callback) {
+        if (callback == null) {
+            storageProvider.addRequest(requestData, writeInSync);
+        } else {
+            String callbackID = UUID.randomUUID().toString();
+            internalRequestCallbacks.put(callbackID, callback);
+            String callbackParam = "&callback_id=" + UtilsNetworking.urlEncodeString(callbackID);
+            storageProvider.addRequest(requestData + callbackParam, writeInSync);
+        }
+    }
+
+    /**
+     * Registers an action to be executed when the request queue finishes processing (becomes empty).
+     * <p>
+     * Important behaviors:
+     * - Actions persist across multiple queue completions (they are NOT automatically cleared)
+     * - Actions are executed in the order they were registered
+     * - If an action throws an exception, it is logged but does not prevent other actions from running
+     * - To clear all actions, call {@link #flushInternalGlobalRequestCallbackActions()}
+     *
+     * @param runnable The action to execute when the queue finishes
+     */
+    public void registerInternalGlobalRequestCallbackAction(Runnable runnable) {
+        internalGlobalRequestCallbackActions.add(runnable);
+    }
+
+    /**
+     * Clears all registered global request callback actions.
+     * <p>
+     * After calling this method, no actions will be executed on future queue completions
+     * until new actions are registered via {@link #registerInternalGlobalRequestCallbackAction(Runnable)}.
+     */
+    void flushInternalGlobalRequestCallbackActions() {
+        internalGlobalRequestCallbackActions.clear();
     }
 
     /**
@@ -858,11 +1047,7 @@ class ConnectionQueue implements RequestQueueProvider {
      */
     boolean isRequestQueueEmpty() {
         String rawRequestQueue = storageProvider.getRequestQueueRaw();
-        if (rawRequestQueue.length() > 0) {
-            return false;
-        } else {
-            return true;
-        }
+        return rawRequestQueue.isEmpty();
     }
 
     // for unit testing

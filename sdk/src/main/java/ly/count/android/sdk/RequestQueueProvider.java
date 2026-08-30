@@ -9,13 +9,11 @@ interface RequestQueueProvider {
 
     void updateSession(final int duration);
 
-    void changeDeviceId(String deviceId, final int duration);
+    void changeDeviceId(String deviceId, String oldDeviceId);
 
-    void tokenSession(String token, Countly.CountlyMessagingMode mode, Countly.CountlyMessagingProvider provider);
+    void tokenSession(String token, Countly.CountlyMessagingProvider provider);
 
     void endSession(final int duration);
-
-    void endSession(final int duration, String deviceIdOverride);
 
     void sendLocation(boolean locationDisabled, String locationCountryCode, String locationCity, String locationGpsCoordinates, String locationIpAddress);
 
@@ -31,6 +29,8 @@ interface RequestQueueProvider {
 
     void recordEvents(final String events);
 
+    void recordEvents(final String events, @Nullable InternalRequestCallback callback);
+
     void sendConsentChanges(String formattedConsentChanges);
 
     void sendAPMCustomTrace(String key, Long durationMs, Long startMs, Long endMs, String customMetrics);
@@ -43,6 +43,12 @@ interface RequestQueueProvider {
 
     void sendDirectRequest(@NonNull final Map<String, String> requestData);
 
+    void sendMetricsRequest(@NonNull String preparedMetrics);
+
+    void enrollToKeys(@NonNull String[] keys);
+
+    void exitForKeys(@NonNull String[] keys);
+
     //todo these should be moved or replaced in the future
     boolean queueContainsTemporaryIdItems();
 
@@ -52,13 +58,11 @@ interface RequestQueueProvider {
 
     String prepareRemoteConfigRequestLegacy(@Nullable String keysInclude, @Nullable String keysExclude, @NonNull String preparedMetrics);
 
-    String prepareRemoteConfigRequest(@Nullable String keysInclude, @Nullable String keysExclude, @NonNull String preparedMetrics);
-
-    String prepareEnrollmentParameters(@NonNull String[] keys);
-
-    String prepareRemovalParameters(@NonNull String[] keys);
+    String prepareRemoteConfigRequest(@Nullable String keysInclude, @Nullable String keysExclude, @NonNull String preparedMetrics, boolean autoEnroll);
 
     String prepareFetchAllVariants(); // for fetching all A/B test variants
+
+    String prepareFetchAllExperiments(); // for fetching all A/B test information (like with exp ID, definition etc, including variants)
 
     String prepareEnrollVariant(String key, String Variant); // for enrolling to an A/B test variant
 
@@ -67,4 +71,10 @@ interface RequestQueueProvider {
     String prepareFeedbackListRequest();
 
     String prepareServerConfigRequest();
+
+    String prepareHealthCheckRequest(String preparedMetrics);
+
+    String prepareFetchContents(int portraitWidth, int portraitHeight, int landscapeWidth, int landscapeHeight, String[] categories, String language, String deviceType, @Nullable String contentId);
+
+    void registerInternalGlobalRequestCallbackAction(Runnable runnable);
 }

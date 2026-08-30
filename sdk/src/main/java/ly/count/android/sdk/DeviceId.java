@@ -21,6 +21,10 @@ public class DeviceId {
     OpenUDIDProvider openUDIDProvider;
 
     protected DeviceId(@Nullable String providedId, @NonNull StorageProvider givenStorageProvider, @NonNull ModuleLog moduleLog, @NonNull OpenUDIDProvider openUDIDProvider) {
+        assert givenStorageProvider != null;
+        assert moduleLog != null;
+        assert openUDIDProvider != null;
+
         if ("".equals(providedId)) {
             throw new IllegalStateException("Empty device ID is not a valid value, [" + providedId + "]");
         }
@@ -58,8 +62,8 @@ public class DeviceId {
 
                 if (providedId == null) {
                     //if the provided ID is 'null' then that means that a new ID must be generated
-                    L.i("[DeviceId-int] Using OpenUDID");
-                    setAndStoreId(DeviceIdType.OPEN_UDID, openUDIDProvider.getOpenUDID());
+                    L.i("[DeviceId-int] Using UUID");
+                    setAndStoreId(DeviceIdType.OPEN_UDID, openUDIDProvider.getUUID());
                 } else if (providedId.equals(temporaryCountlyDeviceId)) {
                     L.i("[DeviceId-int] Entering temp ID mode");
 
@@ -98,9 +102,12 @@ public class DeviceId {
     }
 
     protected String getCurrentId() {
+        assert id != null;
+        assert type != null;
+
         if (id == null && type == DeviceIdType.OPEN_UDID) {
-            //using openUDID as a fallback
-            id = openUDIDProvider.getOpenUDID();
+            //using UUID as a fallback
+            id = openUDIDProvider.getUUID();
         }
         return id;
     }
@@ -108,14 +115,17 @@ public class DeviceId {
     /**
      * Used only for tests
      *
-     * @param type
-     * @param id
+     * @param setType
+     * @param setId
      */
     @SuppressWarnings("SameParameterValue")
-    protected void setId(DeviceIdType type, String id) {
-        L.v("[DeviceId-int] setId, Device ID is " + id + " (type " + type + ")");
-        this.type = type;
-        this.id = id;
+    protected void setId(@NonNull DeviceIdType setType, @NonNull String setId) {
+        assert setId != null;
+        assert setType != null;
+
+        L.v("[DeviceId-int] setId, Device ID is " + setId + " (type " + setType + ")");
+        this.type = setType;
+        this.id = setId;
     }
 
     /**
@@ -124,21 +134,26 @@ public class DeviceId {
      * @param deviceId
      */
     protected void changeToCustomId(@NonNull String deviceId) {
+        assert deviceId != null;
+
         L.v("[DeviceId-int] changeToCustomId, current Device ID is [" + id + "] new ID is[" + deviceId + "]");
         setAndStoreId(DeviceIdType.DEVELOPER_SUPPLIED, deviceId);
     }
 
     protected void enterTempIDMode() {
         L.v("[DeviceId-int] enterTempIDMode");
-        setAndStoreId(DeviceIdType.DEVELOPER_SUPPLIED, ly.count.android.sdk.DeviceId.temporaryCountlyDeviceId);
+        setAndStoreId(DeviceIdType.TEMPORARY_ID, ly.count.android.sdk.DeviceId.temporaryCountlyDeviceId);
     }
 
-    void setAndStoreId(DeviceIdType type, String deviceId) {
-        this.id = deviceId;
-        this.type = type;
+    void setAndStoreId(@NonNull DeviceIdType setType, @NonNull String setDeviceId) {
+        assert setType != null;
+        assert setDeviceId != null;
 
-        storageProvider.setDeviceID(deviceId);
-        storageProvider.setDeviceIDType(type.toString());
+        this.id = setDeviceId;
+        this.type = setType;
+
+        storageProvider.setDeviceID(setDeviceId);
+        storageProvider.setDeviceIDType(setType.toString());
     }
 
     /**
@@ -147,9 +162,8 @@ public class DeviceId {
      * @return Currently used device ID type
      */
     protected DeviceIdType getType() {
-        if (isTemporaryIdModeEnabled()) {
-            return DeviceIdType.TEMPORARY_ID;
-        }
+        assert type != null;
+
         return type;
     }
 

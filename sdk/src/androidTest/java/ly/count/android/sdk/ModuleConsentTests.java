@@ -1,33 +1,22 @@
 package ly.count.android.sdk;
 
-import android.app.Application;
-import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
-import java.lang.reflect.Array;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Map;
 import org.json.JSONException;
-import org.json.JSONObject;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.mockito.ArgumentCaptor;
-import org.mockito.Mockito;
+import org.mockito.exceptions.verification.NoInteractionsWanted;
 
-import static androidx.test.InstrumentationRegistry.getContext;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.times;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 @RunWith(AndroidJUnit4.class)
 public class ModuleConsentTests {
 
-    protected static final String[] usedFeatureNames = new String[] {
+    protected static final String[] usedFeatureNames = {
         Countly.CountlyFeatureNames.sessions,
         Countly.CountlyFeatureNames.events,
         Countly.CountlyFeatureNames.views,
@@ -42,6 +31,8 @@ public class ModuleConsentTests {
         Countly.CountlyFeatureNames.feedback,
         Countly.CountlyFeatureNames.clicks,
         Countly.CountlyFeatureNames.scrolls,
+        Countly.CountlyFeatureNames.content,
+        Countly.CountlyFeatureNames.metrics,
     };
 
     @Before
@@ -186,11 +177,11 @@ public class ModuleConsentTests {
      * No requests should be created.
      * There should be no interactions with the mock
      */
-    @Test
+    @Test(expected = NoInteractionsWanted.class)
     public void initTimeNoConsentRequiredRQ() {
         RequestQueueProvider rqp = mock(RequestQueueProvider.class);
         Countly mCountly = new Countly().init(TestUtils.createConsentCountlyConfig(false, null, null, rqp));
-        verifyZeroInteractions(rqp);
+        verifyNoInteractions(rqp); // This test is no longer valid because we fetch server config
     }
 
     /**
@@ -202,7 +193,8 @@ public class ModuleConsentTests {
     public void initTimeNoConsentGivenRQ() throws JSONException {
         RequestQueueProvider rqp = mock(RequestQueueProvider.class);
         Countly mCountly = new Countly().init(TestUtils.createConsentCountlyConfig(true, null, null, rqp));
-        Assert.assertEquals(2, Mockito.mockingDetails(rqp).getInvocations().size());
+        //Assert.assertEquals(2, Mockito.mockingDetails(rqp).getInvocations().size());
+        //above is not valid anymore because we fetch server config so this test is no longer valid
 
         TestUtils.verifyLocationValuesInRQMock(1, true, null, null, null, null, rqp);
         TestUtils.verifyConsentValuesInRQMock(1, new String[] {}, usedFeatureNames, rqp);
@@ -217,7 +209,7 @@ public class ModuleConsentTests {
     @Test
     public void initTimeSetConsentRQ_2() throws JSONException {
         RequestQueueProvider rqp = mock(RequestQueueProvider.class);
-        String[] initialConsent = new String[] { Countly.CountlyFeatureNames.clicks, Countly.CountlyFeatureNames.push, Countly.CountlyFeatureNames.users, Countly.CountlyFeatureNames.feedback };
+        String[] initialConsent = { Countly.CountlyFeatureNames.clicks, Countly.CountlyFeatureNames.push, Countly.CountlyFeatureNames.users, Countly.CountlyFeatureNames.feedback };
         Countly mCountly = new Countly().init(TestUtils.createConsentCountlyConfig(true, initialConsent, null, rqp));
 
         //this should send consent state and empty location
@@ -234,7 +226,7 @@ public class ModuleConsentTests {
     @Test
     public void initTimeSetConsentRQ_3() throws JSONException {
         RequestQueueProvider rqp = mock(RequestQueueProvider.class);
-        String[] initialConsent = new String[] { Countly.CountlyFeatureNames.clicks, Countly.CountlyFeatureNames.push, Countly.CountlyFeatureNames.users, Countly.CountlyFeatureNames.feedback, Countly.CountlyFeatureNames.location };
+        String[] initialConsent = { Countly.CountlyFeatureNames.clicks, Countly.CountlyFeatureNames.push, Countly.CountlyFeatureNames.users, Countly.CountlyFeatureNames.feedback, Countly.CountlyFeatureNames.location };
         Countly mCountly = new Countly().init(TestUtils.createConsentCountlyConfig(true, initialConsent, null, rqp));
 
         TestUtils.verifyConsentValuesInRQMock(1, initialConsent, TestUtils.getReminderConsent(initialConsent), rqp);
@@ -250,7 +242,7 @@ public class ModuleConsentTests {
     @Test
     public void initTimeSetConsentRQ_4() throws JSONException {
         RequestQueueProvider rqp = mock(RequestQueueProvider.class);
-        String[] initialConsent = new String[] { Countly.CountlyFeatureNames.attribution, Countly.CountlyFeatureNames.starRating, Countly.CountlyFeatureNames.users, Countly.CountlyFeatureNames.feedback, Countly.CountlyFeatureNames.location };
+        String[] initialConsent = { Countly.CountlyFeatureNames.attribution, Countly.CountlyFeatureNames.starRating, Countly.CountlyFeatureNames.users, Countly.CountlyFeatureNames.feedback, Countly.CountlyFeatureNames.location };
         CountlyConfig cc = TestUtils.createConsentCountlyConfig(true, initialConsent, null, rqp);
         cc.setLocation("qw", "Böston 墨尔本", "123.9009", "qwe890");
         Countly mCountly = new Countly().init(cc);
@@ -259,9 +251,21 @@ public class ModuleConsentTests {
         TestUtils.verifyLocationValuesInRQMockValues(cc.locationCountyCode, cc.locationCity, cc.locationLocation, cc.locationIpAddress, rqp);
     }
 
+    protected static void validateConsentRequest(String deviceId, int idx, boolean[] consents) {
+        Map<String, Object> consentsMap =
+            TestUtils.map("sessions", consents[0], "crashes", consents[1], "users", consents[2], "push", consents[3], "feedback", consents[4], "scrolls", consents[5], "remote-config", consents[6], "attribution", consents[7], "clicks", consents[8], "location", consents[9], "star-rating",
+                consents[10], "events", consents[11], "views", consents[12], "apm", consents[13], "content", consents[14], "metrics", consents[15]);
+        TestUtils.validateRequest(deviceId, TestUtils.map("consent", consentsMap), idx);
+    }
+
+    protected static void validateAllConsentRequest(String deviceId, int idx) {
+        validateConsentRequest(deviceId, idx, new boolean[] { true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true });
+    }
+
     // TODO test that makes sure that the consent change request is created correctly
     // TODO test that makes sure that the consent change request is not created for duplicate triggers
     // TODO make sure that the consent request is correctly created after init
     // TODO test that consent given / removed triggers are played correctly
     // TODO ?make tests for formatConsentState
+    // TODO test give all consent
 }

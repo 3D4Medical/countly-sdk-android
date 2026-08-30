@@ -1,6 +1,10 @@
 package ly.count.android.sdk;
 
 import android.content.Context;
+import android.util.DisplayMetrics;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import java.util.Map;
 
 interface MetricProvider {
     String getOS();
@@ -21,6 +25,7 @@ interface MetricProvider {
 
     String getLocale();
 
+    @NonNull
     String getAppVersion(final Context context);
 
     String getStore(final Context context);
@@ -37,17 +42,21 @@ interface MetricProvider {
 
     String getOpenGL(Context context);
 
-    String getDiskCurrent();
+    @Nullable String getBatteryLevel(Context context);
 
-    String getDiskTotal();
-
-    String getBatteryLevel(Context context);
-
-    String getOrientation(Context context);
+    @Nullable String getOrientation(Context context);
 
     String isRooted();
 
-    String isOnline(Context context);
+    @Nullable String isOnline(Context context);
 
     String isMuted(Context context);
+
+    String hasHinge(Context context);
+
+    String getRunningTime();
+
+    DisplayMetrics getDisplayMetrics(Context context);
+
+    Map.Entry<String, String> getDiskSpaces(Context context);
 }

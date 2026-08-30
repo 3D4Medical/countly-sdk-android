@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="ly.count.android.sdk">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
   <application>
     <activity
@@ -9,12 +8,11 @@
         android:noHistory="true"
         android:taskAffinity=".CountlyPushActivity"
         android:theme="@android:style/Theme.Translucent.NoTitleBar"
-        android:exported="false" />
-    <uses-library android:name="android.test.runner" />
+        android:exported="false"/>
   </application>
 
   <permission
       android:name="${applicationId}.CountlyPush.BROADCAST_PERMISSION"
-      android:protectionLevel="signature" />
+      android:protectionLevel="signature"/>
 
 </manifest>

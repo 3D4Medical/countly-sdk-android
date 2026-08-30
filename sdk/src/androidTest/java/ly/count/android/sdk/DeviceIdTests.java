@@ -1,16 +1,16 @@
 package ly.count.android.sdk;
 
 import androidx.test.ext.junit.runners.AndroidJUnit4;
+import java.util.Collections;
+import org.json.JSONArray;
+import org.json.JSONException;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
-import static androidx.test.InstrumentationRegistry.getContext;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotEquals;
-import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 
@@ -23,12 +23,14 @@ public class DeviceIdTests {
 
     @Before
     public void setUp() {
-        Countly.sharedInstance().setLoggingEnabled(true);
-        store = new CountlyStore(getContext(), mock(ModuleLog.class));
+        store = TestUtils.getCountlyStore();
         store.clear();
 
+        Countly.sharedInstance().halt();
+        Countly.sharedInstance().setLoggingEnabled(true);
+
         openUDIDProvider = new OpenUDIDProvider() {
-            @Override public String getOpenUDID() {
+            @Override public String getUUID() {
                 return currentOpenUDIDValue;
             }
         };
@@ -37,6 +39,8 @@ public class DeviceIdTests {
     @After
     public void tearDown() {
         store.clear();
+
+        Countly.sharedInstance().halt();
     }
 
     /**
@@ -45,7 +49,7 @@ public class DeviceIdTests {
      */
     @Test(expected = IllegalStateException.class)
     public void constructorCustom_fail_1() {
-        new DeviceId("", store, mock(ModuleLog.class), null);
+        new DeviceId("", store, mock(ModuleLog.class), mock(OpenUDIDProvider.class));
     }
 
     /**
@@ -54,7 +58,7 @@ public class DeviceIdTests {
      */
     @Test
     public void temporaryIdModeEnabled_1() {
-        DeviceId did = new DeviceId("dsd", store, mock(ModuleLog.class), null);
+        DeviceId did = new DeviceId("dsd", store, mock(ModuleLog.class), mock(OpenUDIDProvider.class));
         assertFalse(did.isTemporaryIdModeEnabled());
 
         did.setId(DeviceIdType.OPEN_UDID, DeviceId.temporaryCountlyDeviceId);
@@ -84,7 +88,7 @@ public class DeviceIdTests {
      */
     @Test
     public void temporaryIdModeEnabled_2() {
-        DeviceId did2 = new DeviceId(DeviceId.temporaryCountlyDeviceId, store, mock(ModuleLog.class), null);
+        DeviceId did2 = new DeviceId(DeviceId.temporaryCountlyDeviceId, store, mock(ModuleLog.class), mock(OpenUDIDProvider.class));
         assertTrue(did2.isTemporaryIdModeEnabled());
 
         //todo needs more work
@@ -95,14 +99,14 @@ public class DeviceIdTests {
      */
     @Test
     public void getType() {
-        assertEquals(DeviceIdType.DEVELOPER_SUPPLIED, new DeviceId("dsd", store, mock(ModuleLog.class), null).getType());
+        assertEquals(DeviceIdType.DEVELOPER_SUPPLIED, new DeviceId("dsd", store, mock(ModuleLog.class), mock(OpenUDIDProvider.class)).getType());
         store.clear();
 
-        assertEquals(DeviceIdType.TEMPORARY_ID, new DeviceId(DeviceId.temporaryCountlyDeviceId, store, mock(ModuleLog.class), null).getType());
+        assertEquals(DeviceIdType.TEMPORARY_ID, new DeviceId(DeviceId.temporaryCountlyDeviceId, store, mock(ModuleLog.class), mock(OpenUDIDProvider.class)).getType());
         store.clear();
 
         assertEquals(DeviceIdType.OPEN_UDID, new DeviceId(null, store, mock(ModuleLog.class), new OpenUDIDProvider() {
-            @Override public String getOpenUDID() {
+            @Override public String getUUID() {
                 return "abc";
             }
         }).getType());
@@ -114,12 +118,12 @@ public class DeviceIdTests {
      */
     @Test
     public void getId() {
-        DeviceId did1 = new DeviceId("abc", store, mock(ModuleLog.class), null);
+        DeviceId did1 = new DeviceId("abc", store, mock(ModuleLog.class), mock(OpenUDIDProvider.class));
         assertEquals("abc", did1.getCurrentId());
 
         store.clear();
 
-        DeviceId did2 = new DeviceId(DeviceId.temporaryCountlyDeviceId, store, mock(ModuleLog.class), null);
+        DeviceId did2 = new DeviceId(DeviceId.temporaryCountlyDeviceId, store, mock(ModuleLog.class), mock(OpenUDIDProvider.class));
         assertEquals(DeviceId.temporaryCountlyDeviceId, did2.getCurrentId());
 
         store.clear();
@@ -134,7 +138,7 @@ public class DeviceIdTests {
      */
     @Test
     public void changeToCustomIdAndEnterTempIDMode() {
-        DeviceId did = new DeviceId("abc", store, mock(ModuleLog.class), null);
+        DeviceId did = new DeviceId("abc", store, mock(ModuleLog.class), mock(OpenUDIDProvider.class));
         assertEquals("abc", did.getCurrentId());
         assertEquals(DeviceIdType.DEVELOPER_SUPPLIED, did.getType());
 
@@ -161,19 +165,19 @@ public class DeviceIdTests {
     public void initWithDifferentValuesStartingDevID() {
         store.clear();
 
-        DeviceId did = new DeviceId("abc", store, mock(ModuleLog.class), null);
+        DeviceId did = new DeviceId("abc", store, mock(ModuleLog.class), mock(OpenUDIDProvider.class));
         assertEquals("abc", did.getCurrentId());
         assertEquals(DeviceIdType.DEVELOPER_SUPPLIED, did.getType());
 
-        did = new DeviceId("123", store, mock(ModuleLog.class), null);
+        did = new DeviceId("123", store, mock(ModuleLog.class), mock(OpenUDIDProvider.class));
         assertEquals("abc", did.getCurrentId());
         assertEquals(DeviceIdType.DEVELOPER_SUPPLIED, did.getType());
 
-        did = new DeviceId(null, store, mock(ModuleLog.class), null);
+        did = new DeviceId(null, store, mock(ModuleLog.class), mock(OpenUDIDProvider.class));
         assertEquals("abc", did.getCurrentId());
         assertEquals(DeviceIdType.DEVELOPER_SUPPLIED, did.getType());
 
-        did = new DeviceId(DeviceId.temporaryCountlyDeviceId, store, mock(ModuleLog.class), null);
+        did = new DeviceId(DeviceId.temporaryCountlyDeviceId, store, mock(ModuleLog.class), mock(OpenUDIDProvider.class));
         assertEquals("abc", did.getCurrentId());
         assertEquals(DeviceIdType.DEVELOPER_SUPPLIED, did.getType());
     }
@@ -251,5 +255,99 @@ public class DeviceIdTests {
         DeviceId did = new DeviceId("123", store, mock(ModuleLog.class), openUDIDProvider);
         assertEquals("xxx", did.getCurrentId());
         assertEquals(DeviceIdType.OPEN_UDID, did.getType());
+    }
+
+    /**
+     * Case where multiple device ID change calls affect the session duration
+     * This is a scenario where the session duration is correctly calculated and sent
+     * ---
+     * The session duration is calculated based on the time between the last two device ID changes
+     * And for every device ID change, a session duration is sent flow should be like this:
+     * ---
+     * set a couple of user properties
+     * sleep 1 second
+     * change device ID with merge
+     * save user profiles
+     * sleep 2 seconds
+     * change device ID without merge (creates a session duration request with the duration of 3 seconds) and will generate new begin session because consent not required
+     * -- at this point 4 requests are generated (firs begin, 1 merge, 1 user profile, 1 end session for without merge, 1 begin session for the new user)
+     * sleep 1 second
+     * set user property and save it
+     * change device ID without merge with same device id (no session duration request)
+     * set user properties
+     * sleep 1 second
+     * change device ID without merge with same device id (no session duration request)
+     * save user properties
+     * change device ID without merge with same device id (no session duration request)
+     * sleep 1 second
+     * set user properties and save them
+     * sleep 1 second
+     * change device ID with merge (creates a session duration request with the duration of 4 seconds)
+     * -- at this point 9 requests are generated (firs begin, 1 merge, 1 user profile, 1 end session for without merge, 1 begin session for the new user, 1 user profile, 1 user profile, 1 user profile, 1 merge)
+     */
+    @Test
+    public void sessionDurationScenario_1() throws InterruptedException, JSONException {
+        CountlyConfig config = TestUtils.createBaseConfig();
+        config.setRequiresConsent(false);
+        config.lifecycleObserver = () -> true;
+
+        Countly countly = new Countly().init(config);
+        ModuleSessionsTests.validateSessionBeginRequest(0, TestUtils.commonDeviceId);
+
+        countly.userProfile().setProperty("prop1", "string");
+        countly.userProfile().setProperty("prop2", 123);
+        countly.userProfile().setProperty("prop3", false);
+
+        Thread.sleep(1000);
+
+        countly.deviceId().changeWithMerge("ff_merge");
+        countly.userProfile().save();
+
+        Thread.sleep(2000);
+
+        countly.deviceId().changeWithoutMerge("ff"); // this will generate a request with "end_session", "session_duration" fields and reset duration + begin_session
+        assertEquals(6, TestUtils.getCurrentRQ().length); // not 5 anymore, it will send orientation event as well
+
+        TestUtils.validateRequest("ff_merge", TestUtils.map("old_device_id", "1234"), 1);
+        ModuleEventsTests.validateEventInRQ("ff_merge", "[CLY]_orientation", null, 1, 0.0d, 0.0d, "_CLY_", "_CLY_", "_CLY_", "_CLY_", 2, -1, 0, 1);
+        ModuleUserProfileTests.validateUserProfileRequest("ff_merge", 3, 6, TestUtils.map(), TestUtils.map("prop2", 123, "prop1", "string", "prop3", false));
+        ModuleSessionsTests.validateSessionEndRequest(4, 3, "ff_merge");
+
+        Thread.sleep(1000);
+
+        countly.userProfile().setProperty("prop4", Collections.singletonList("sd"));
+        countly.userProfile().save();
+        countly.deviceId().changeWithoutMerge("ff"); // this will not affect the session duration
+        countly.userProfile().setProperty("prop5", TestUtils.map("key", "value"));
+        countly.userProfile().setProperty("prop6", TestUtils.map("key", 123));
+        countly.userProfile().setProperty("prop7", TestUtils.map("key", false));
+
+        Thread.sleep(1000);
+
+        countly.deviceId().changeWithoutMerge("ff"); // this will not affect the session duration
+        countly.userProfile().save();
+        countly.deviceId().changeWithoutMerge("ff"); // this will not affect the session duration
+
+        Thread.sleep(1000);
+
+        countly.userProfile().setProperty("prop1", "string_a");
+        countly.userProfile().setProperty("prop2", 456);
+        countly.userProfile().setProperty("prop3", true);
+        countly.userProfile().save();
+
+        Thread.sleep(1000);
+
+        countly.deviceId().changeWithMerge("ff_merge"); // this will generate a request with "session_duration" field and reset duration
+
+        assertEquals(11, TestUtils.getCurrentRQ().length);
+
+        ModuleUserProfileTests.validateUserProfileRequest("ff", 7, 11, TestUtils.map(), TestUtils.map("prop4", new JSONArray(Collections.singletonList("sd"))));
+        ModuleUserProfileTests.validateUserProfileRequest("ff", 8, 11, TestUtils.map(), TestUtils.map());
+        ModuleUserProfileTests.validateUserProfileRequest("ff", 9, 11, TestUtils.map(), TestUtils.map("prop2", 456, "prop1", "string_a", "prop3", true));
+
+        TestUtils.validateRequest("ff_merge", TestUtils.map("old_device_id", "ff"), 10);
+
+        countly.halt();
+        store.clear();
     }
 }

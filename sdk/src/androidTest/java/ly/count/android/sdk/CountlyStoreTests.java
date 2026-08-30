@@ -33,12 +33,10 @@ import java.util.List;
 import org.json.JSONException;
 import org.json.JSONObject;
 import org.junit.After;
-import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
-import static androidx.test.InstrumentationRegistry.getContext;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -58,11 +56,12 @@ public class CountlyStoreTests {
 
     final String[] eKeys = TestUtils.eKeys;
     final String[] requestEntries = TestUtils.requestEntries;
+    final String[] oldRequestEntries = TestUtils.tooOldRequestEntries;
 
     @Before
     public void setUp() {
         Countly.sharedInstance().setLoggingEnabled(true);
-        store = new CountlyStore(getContext(), mock(ModuleLog.class));
+        store = new CountlyStore(TestUtils.getContext(), mock(ModuleLog.class));
         sp = store;
         store.clear();
     }
@@ -93,7 +92,7 @@ public class CountlyStoreTests {
      * @param cs
      */
     void RecordEvent(Event e, CountlyStore cs) {
-        cs.recordEventToEventQueue(e.key, TestUtils.combineSegmentation(e), e.count, e.sum, e.dur, e.timestamp, e.hour, e.dow, e.id, e.pvid, e.cvid, e.peid);
+        cs.recordEventToEventQueue(e.key, e.segmentation, e.count, e.sum, e.dur, e.timestamp, e.hour, e.dow, e.id, e.pvid, e.cvid, e.peid);
     }
 
     /**
@@ -219,7 +218,7 @@ public class CountlyStoreTests {
         final List<Event> expected = new ArrayList<>(1);
         expected.add(event1);
         final List<Event> actual = store.getEventList();
-        Assert.assertEquals(expected, actual);
+        assertEquals(expected, actual);
     }
 
     /**
@@ -230,9 +229,9 @@ public class CountlyStoreTests {
         final Event event1 = CreateEvent(eKeys[0]);
         event1.timestamp = UtilsTime.currentTimestampMs();
         final Event event2 = CreateEvent(eKeys[1]);
-        event2.timestamp = UtilsTime.currentTimestampMs() - 60000;
+        event2.timestamp = UtilsTime.currentTimestampMs() - 60_000;
         final Event event3 = CreateEvent(eKeys[2]);
-        event3.timestamp = UtilsTime.currentTimestampMs() - 30000;
+        event3.timestamp = UtilsTime.currentTimestampMs() - 30_000;
 
         RecordEvent(event1, store);
         RecordEvent(event2, store);
@@ -255,11 +254,11 @@ public class CountlyStoreTests {
         event1.timestamp = UtilsTime.getCurrentInstant().timestampMs;
 
         final Event event2 = CreateEvent(eKeys[1]);
-        event2.timestamp = UtilsTime.getCurrentInstant().timestampMs - 60000;
+        event2.timestamp = UtilsTime.getCurrentInstant().timestampMs - 60_000;
 
         //insert bad entry
         final String joinedEventsWithBadJSON = event1.toJSON().toString() + ":::blah:::" + event2.toJSON().toString();
-        final SharedPreferences prefs = getContext().getSharedPreferences(countlyStoreName, Context.MODE_PRIVATE);
+        final SharedPreferences prefs = TestUtils.getContext().getSharedPreferences(countlyStoreName, Context.MODE_PRIVATE);
         prefs.edit().putString("EVENTS", joinedEventsWithBadJSON).commit();
 
         final List<Event> expected = new ArrayList<>(2);
@@ -279,11 +278,11 @@ public class CountlyStoreTests {
         event1.timestamp = UtilsTime.getCurrentInstant().timestampMs;
 
         final Event event2 = CreateEvent(eKeys[3]);
-        event2.timestamp = UtilsTime.getCurrentInstant().timestampMs - 60000;
+        event2.timestamp = UtilsTime.getCurrentInstant().timestampMs - 60_000;
 
         //insert null entry
         final String joinedEventsWithBadJSON = event1.toJSON().toString() + ":::{\"key\":null}:::" + event2.toJSON().toString();
-        final SharedPreferences prefs = getContext().getSharedPreferences(countlyStoreName, Context.MODE_PRIVATE);
+        final SharedPreferences prefs = TestUtils.getContext().getSharedPreferences(countlyStoreName, Context.MODE_PRIVATE);
         prefs.edit().putString("EVENTS", joinedEventsWithBadJSON).commit();
 
         final List<Event> expected = new ArrayList<>(2);
@@ -326,16 +325,16 @@ public class CountlyStoreTests {
         final Event addedEvent = addedEvents.get(0);
         assertEquals(event, addedEvent);
         assertEquals(event.count, addedEvent.count);
-        assertEquals(event.sum, addedEvent.sum, 0.0000001);
+        assertEquals(event.sum, addedEvent.sum, 0.000_000_1);
     }
 
     @Test
     public void testRemoveEvents() {
         final Event event1 = CreateEvent(eKeys[1]);
-        event1.timestamp = UtilsTime.currentTimestampMs() - 60000;
+        event1.timestamp = UtilsTime.currentTimestampMs() - 60_000;
 
         final Event event2 = CreateEvent(eKeys[2]);
-        event2.timestamp = UtilsTime.currentTimestampMs() - 30000;
+        event2.timestamp = UtilsTime.currentTimestampMs() - 30_000;
 
         final Event event3 = CreateEvent(eKeys[3]);
         event3.timestamp = UtilsTime.currentTimestampMs();
@@ -356,7 +355,7 @@ public class CountlyStoreTests {
 
     @Test
     public void testClear() {
-        final SharedPreferences prefs = getContext().getSharedPreferences(countlyStoreName, Context.MODE_PRIVATE);
+        final SharedPreferences prefs = TestUtils.getContext().getSharedPreferences(countlyStoreName, Context.MODE_PRIVATE);
         assertFalse(prefs.contains("EVENTS"));
         assertFalse(prefs.contains("CONNECTIONS"));
         store.addRequest("blah", false);
@@ -372,28 +371,21 @@ public class CountlyStoreTests {
 
     @Test
     public void setGetMessagingProvider() {
-        assertEquals(0, CountlyStore.getMessagingProvider(getContext()));
-        CountlyStore.storeMessagingProvider(1234, getContext());
-        assertEquals(1234, CountlyStore.getMessagingProvider(getContext()));
-    }
-
-    @Test
-    public void setGetMessagingMode() {
-        assertEquals(-1, CountlyStore.getLastMessagingMode(getContext()));
-        CountlyStore.cacheLastMessagingMode(1234, getContext());
-        assertEquals(1234, CountlyStore.getLastMessagingMode(getContext()));
+        assertEquals(0, CountlyStore.getMessagingProvider(TestUtils.getContext()));
+        CountlyStore.storeMessagingProvider(1234, TestUtils.getContext());
+        assertEquals(1234, CountlyStore.getMessagingProvider(TestUtils.getContext()));
     }
 
     @Test
     public void setGetClearCachedPushData() {
-        final SharedPreferences prefs = getContext().getSharedPreferences(countlyStoreNamePush, Context.MODE_PRIVATE);
+        final SharedPreferences prefs = TestUtils.getContext().getSharedPreferences(countlyStoreNamePush, Context.MODE_PRIVATE);
         String keyX = "PUSH_ACTION_ID";
         String keyY = "PUSH_ACTION_INDEX";
         assertFalse(prefs.contains(keyX));
         assertFalse(prefs.contains(keyY));
 
         assertEquals(new String[] { null, null }, store.getCachedPushData());
-        CountlyStore.cachePushData("asdf", "1234", getContext());
+        CountlyStore.cachePushData("asdf", "1234", TestUtils.getContext());
         assertEquals(new String[] { "asdf", "1234" }, store.getCachedPushData());
 
         store.clearCachedPushData();
@@ -404,11 +396,11 @@ public class CountlyStoreTests {
 
     @Test
     public void setGetConsentPush() {
-        assertEquals(false, CountlyStore.getConsentPushNoInit(getContext()));
+        assertEquals(false, CountlyStore.getConsentPushNoInit(TestUtils.getContext()));
         assertEquals(false, store.getConsentPush());
         store.setConsentPush(true);
         assertEquals(true, store.getConsentPush());
-        assertEquals(true, CountlyStore.getConsentPushNoInit(getContext()));
+        assertEquals(true, CountlyStore.getConsentPushNoInit(TestUtils.getContext()));
         store.setConsentPush(false);
         assertEquals(false, store.getConsentPush());
     }
@@ -504,12 +496,70 @@ public class CountlyStoreTests {
      */
     @Test
     public void deleteOldestRequest() {
+        store.maxRequestQueueSize = 5;
+        store.addRequest(requestEntries[0], false);
+        store.addRequest(requestEntries[1], false);
+        store.addRequest(requestEntries[2], false);
+        store.addRequest(requestEntries[3], false);
+        store.addRequest(requestEntries[4], false);
+        assertArrayEquals(new String[] { requestEntries[0], requestEntries[1], requestEntries[2], requestEntries[3], requestEntries[4] }, store.getRequests());
+        store.maxRequestQueueSize = 3;
+        store.addRequest(requestEntries[5], false);
+        assertArrayEquals(new String[] { requestEntries[3], requestEntries[4], requestEntries[5] }, store.getRequests());
+    }
+
+    /**
+     * Validating that 'checkAndRemoveTooOldRequests' would delete old requests
+     */
+    @Test
+    public void deleteOldRequests() {
+        // add requests with old timestamps and a new/weird one
+        store.addRequest(oldRequestEntries[0], false);
+        store.addRequest(requestEntries[0], false);
+        store.addRequest(oldRequestEntries[1], false);
+        store.addRequest(oldRequestEntries[2], false);
+
+        // nothing erased as no age limit set
+        assertArrayEquals(new String[] { oldRequestEntries[0], requestEntries[0], oldRequestEntries[1], oldRequestEntries[2] }, store.getRequests());
+        List<String> requests = new ArrayList<>(Arrays.asList(store.getRequests()));
+        int beforeQueueSize = requests.size();
+        store.checkAndRemoveTooOldRequests(requests);
+        assertEquals(beforeQueueSize, requests.size());
+        assertArrayEquals(new String[] { oldRequestEntries[0], requestEntries[0], oldRequestEntries[1], oldRequestEntries[2] }, requests.toArray());
+
+        // with age limit, all but weird/new one removed
+        store.setRequestAgeLimit(1);
+        store.checkAndRemoveTooOldRequests(requests);
+        assertEquals(3 + requests.size(), beforeQueueSize);
+        assertArrayEquals(new String[] { requestEntries[0] }, requests.toArray());
+    }
+
+    @Test
+    public void deleteOldRequests_emptyQueue() {
+        List<String> queue = Arrays.asList(store.getRequests());
+        int beforeQueueSize = queue.size();
+        store.checkAndRemoveTooOldRequests(queue);
+        assertEquals(beforeQueueSize, queue.size());
+    }
+
+    @Test
+    public void addRequest_MaxQueueLimit_requestAge() {
+        store.setLimits(3);
+        store.setRequestAgeLimit(1);
         store.addRequest(requestEntries[0], false);
         store.addRequest(requestEntries[1], false);
         store.addRequest(requestEntries[2], false);
         assertArrayEquals(new String[] { requestEntries[0], requestEntries[1], requestEntries[2] }, store.getRequests());
-        store.deleteOldestRequest();
-        assertArrayEquals(new String[] { requestEntries[1], requestEntries[2] }, store.getRequests());
+
+        store.addRequest(oldRequestEntries[0], false);
+
+        assertArrayEquals(new String[] { requestEntries[1], requestEntries[2], oldRequestEntries[0] }, store.getRequests());
+
+        store.addRequest(oldRequestEntries[1], false);
+        assertArrayEquals(new String[] { requestEntries[1], requestEntries[2], oldRequestEntries[1] }, store.getRequests());
+
+        store.addRequest(requestEntries[3], false);
+        assertArrayEquals(new String[] { requestEntries[1], requestEntries[2], requestEntries[3] }, store.getRequests());
     }
 
     /**
@@ -538,8 +588,8 @@ public class CountlyStoreTests {
      */
     @Test
     public void testDeviceIDStorage() {
-        String[] values = new String[] { "aa", null, "bb", "", "cc" };
-        String[] values2 = new String[] { "11", "22", null, "33", "" };
+        String[] values = { "aa", null, "bb", "", "cc" };
+        String[] values2 = { "11", "22", null, "33", "" };
 
         assertNull(sp.getDeviceID());
         assertNull(sp.getDeviceIDType());
@@ -589,7 +639,7 @@ public class CountlyStoreTests {
         assertTrue(sp.anythingSetInStorage());
         store.clear();
 
-        store.recordEventToEventQueue("dfdf", null, 5, 5, 3, 34545L, 4, 2, null, null, null, null);
+        store.recordEventToEventQueue("dfdf", null, 5, 5, 3, 34_545L, 4, 2, null, null, null, null);
         assertTrue(sp.anythingSetInStorage());
         store.clear();
 
@@ -617,23 +667,19 @@ public class CountlyStoreTests {
         assertTrue(sp.anythingSetInStorage());
         store.clear();
 
-        CountlyStore.cacheLastMessagingMode(789, getContext());
+        CountlyStore.storeMessagingProvider(9623, TestUtils.getContext());
         assertTrue(sp.anythingSetInStorage());
         store.clear();
 
-        CountlyStore.storeMessagingProvider(9623, getContext());
+        CountlyStore.cachePushData("mnc", "uio", TestUtils.getContext());
         assertTrue(sp.anythingSetInStorage());
         store.clear();
 
-        CountlyStore.cachePushData("mnc", "uio", getContext());
+        CountlyStore.cachePushData(null, "uio", TestUtils.getContext());
         assertTrue(sp.anythingSetInStorage());
         store.clear();
 
-        CountlyStore.cachePushData(null, "uio", getContext());
-        assertTrue(sp.anythingSetInStorage());
-        store.clear();
-
-        CountlyStore.cachePushData("mnc", null, getContext());
+        CountlyStore.cachePushData("mnc", null, TestUtils.getContext());
         assertTrue(sp.anythingSetInStorage());
         store.clear();
 
@@ -655,7 +701,7 @@ public class CountlyStoreTests {
         sp.replaceRequestList(new ArrayList<String>());
         assertTrue(sp.anythingSetInStorage());
 
-        store.recordEventToEventQueue("dfdf", null, 5, 5, 3, 34545L, 4, 2, null, null, null, null);
+        store.recordEventToEventQueue("dfdf", null, 5, 5, 3, 34_545L, 4, 2, null, null, null, null);
         assertTrue(sp.anythingSetInStorage());
 
         sp.setStarRatingPreferences("dfg");
@@ -676,13 +722,10 @@ public class CountlyStoreTests {
         sp.setDataSchemaVersion(44);
         assertTrue(sp.anythingSetInStorage());
 
-        CountlyStore.cacheLastMessagingMode(789, getContext());
+        CountlyStore.storeMessagingProvider(9623, TestUtils.getContext());
         assertTrue(sp.anythingSetInStorage());
 
-        CountlyStore.storeMessagingProvider(9623, getContext());
-        assertTrue(sp.anythingSetInStorage());
-
-        CountlyStore.cachePushData("mnc", "uio", getContext());
+        CountlyStore.cachePushData("mnc", "uio", TestUtils.getContext());
         assertTrue(sp.anythingSetInStorage());
 
         sp.setServerConfig("qwe");
@@ -694,7 +737,7 @@ public class CountlyStoreTests {
      */
     @Test
     public void getEventQueueSizeEmpty() {
-        store.setEventData("");
+        store.writeEventDataToStorage("");
         assertEquals(0, sp.getEventQueueSize());
     }
 
@@ -703,7 +746,7 @@ public class CountlyStoreTests {
      */
     @Test
     public void getEventQueueSizeSimple() {
-        store.setEventData("a" + CountlyStore.DELIMITER + "b");
+        store.writeEventDataToStorage("a" + CountlyStore.DELIMITER + "b");
         assertEquals(2, sp.getEventQueueSize());
     }
 
@@ -715,10 +758,10 @@ public class CountlyStoreTests {
      */
     @Test
     public void getEventsForRequestAndEmptyEventQueueWithNoEvents() throws UnsupportedEncodingException {
-        store.setEventData("");
+        store.writeEventDataToStorage("");
         final String expected = URLEncoder.encode("[]", "UTF-8");
         assertEquals(expected, sp.getEventsForRequestAndEmptyEventQueue());
-        Assert.assertEquals(0, sp.getEventQueueSize());
+        assertEquals(0, sp.getEventQueueSize());
     }
 
     /**
@@ -737,14 +780,62 @@ public class CountlyStoreTests {
         final String jsonToEncode = "[" + event1.toJSON().toString() + "," + event2.toJSON().toString() + "]";
         final String expected = URLEncoder.encode(jsonToEncode, "UTF-8");
         assertEquals(expected, sp.getEventsForRequestAndEmptyEventQueue());
-        Assert.assertEquals(0, sp.getEventQueueSize());
+        assertEquals(0, sp.getEventQueueSize());
     }
 
     @Test
     public void getSetServerConfig() {
         store.clear();
-        Assert.assertNull(sp.getServerConfig());
+        assertNull(sp.getServerConfig());
         sp.setServerConfig("qwe");
-        Assert.assertEquals("qwe", sp.getServerConfig());
+        assertEquals("qwe", sp.getServerConfig());
+    }
+
+    /**
+     * <pre>
+     * 1- Init countly with the limit of 250 requests
+     *  - Check RQ is empty
+     * 2- Add 300 requests
+     *  - Check if the first 50 requests are removed
+     *  - Check size is 250
+     * 3- Stop the countly
+     * 4 - Init countly with the limit of 10 requests
+     *  - Check RQ is 250
+     * 5- Add 20 requests
+     *  - On every request addition queue should be dropped to the limit of 10
+     *  - On first one queue should be dropped to the 150
+     *  - On second one queue should be dropped to the 50
+     *  - On third one queue should be dropped to the 10
+     *  - On the last one queue should be size of 10
+     *  </pre>
+     */
+    @Test
+    public void addRequest_maxQueueSizeLimit_Scenario() {
+        Countly countly = new Countly().init(TestUtils.createBaseConfig().setMaxRequestQueueSize(250));
+        assertEquals(0, TestUtils.getCurrentRQ().length);
+
+        addRequests(300, countly.countlyStore);
+        assertEquals(250, TestUtils.getCurrentRQ().length);
+
+        countly = new Countly().init(TestUtils.createBaseConfig().setMaxRequestQueueSize(10));
+        assertEquals(250, TestUtils.getCurrentRQ().length);
+
+        addRequests(1, countly.countlyStore);
+        assertEquals(150, TestUtils.getCurrentRQ().length);
+
+        addRequests(1, countly.countlyStore);
+        assertEquals(50, TestUtils.getCurrentRQ().length);
+
+        addRequests(1, countly.countlyStore);
+        assertEquals(10, TestUtils.getCurrentRQ().length);
+
+        addRequests(17, countly.countlyStore);
+        assertEquals(10, TestUtils.getCurrentRQ().length);
+    }
+
+    private void addRequests(int count, CountlyStore countlyStore) {
+        for (int i = 0; i < count; i++) {
+            countlyStore.addRequest("request" + i, false);
+        }
     }
 }

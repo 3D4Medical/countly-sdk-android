@@ -2,25 +2,24 @@ package ly.count.android.sdk;
 
 import android.app.Activity;
 import android.app.Application;
+import android.content.Context;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.test.core.app.ApplicationProvider;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONException;
 import org.json.JSONObject;
 import org.junit.Assert;
 import org.mockito.ArgumentCaptor;
 
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyDouble;
-import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -33,16 +32,20 @@ public class TestUtils {
     //
 
     //convenience arrays for referencing during tests
-    public static final String[] eKeys = new String[] { "eventKey1", "eventKey2", "eventKey3", "eventKey4", "eventKey5", "eventKey6", "eventKey7" };
-    public static final String[] vNames = new String[] { "vienName1", "vienName2", "vienName3", "vienName4", "vienName5", "vienName6", "vienName7" };
-    public static final String[] requestEntries = new String[] { "blah", "blah1", "blah2", "123", "456", "678", "890" };
-    public static final String[] viewIDVals = new String[] { "idv1", "idv2", "idv3", "idv4", "idv5", "idv6", "idv7", "idv8", "idv9", "idv10" };
-    public static final String[] eventIDVals = new String[] { "ide1", "ide2", "ide3", "ide4", "ide5", "ide6", "ide7", "ide8", "ide9", "ide10" };
+    public static final String[] eKeys = { "eventKey1", "eventKey2", "eventKey3", "eventKey4", "eventKey5", "eventKey6", "eventKey7" };
+    public static final String[] vNames = { "vienName1", "vienName2", "vienName3", "vienName4", "vienName5", "vienName6", "vienName7" };
+    public static final String[] requestEntries = { "blah", "blah1", "blah2", "123", "456", "678", "890" };
+    public static final String[] tooOldRequestEntries = { "&timestamp=1664273584000", "&timestamp=1664273554000", "&timestamp=1664272584000" };
+    public static final String[] viewIDVals = { "idv1", "idv2", "idv3", "idv4", "idv5", "idv6", "idv7", "idv8", "idv9", "idv10" };
+    public static final String[] eventIDVals = { "ide1", "ide2", "ide3", "ide4", "ide5", "ide6", "ide7", "ide8", "ide9", "ide10" };
 
     //common values used for SDK init during tests
     public final static String commonURL = "http://test.count.ly";
     public final static String commonAppKey = "appkey";
     public final static String commonDeviceId = "1234";
+    public final static String SDK_NAME = "java-native-android";
+    public final static String SDK_VERSION = "26.1.1";
+    public static final int MAX_THREAD_COUNT_PER_STACK_TRACE = 50;
 
     public static class Activity2 extends Activity {
     }
@@ -50,42 +53,30 @@ public class TestUtils {
     public static class Activity3 extends Activity {
     }
 
-    public static CountlyConfig createConfigurationConfig(boolean enableServerConfig, ImmediateRequestGenerator irGen) {
-        CountlyConfig cc = (new CountlyConfig((Application) ApplicationProvider.getApplicationContext(), commonAppKey, commonURL))
-            .setDeviceId(commonDeviceId)
-            .setLoggingEnabled(true)
-            .enableCrashReporting();
-
+    static CountlyConfig createIRGeneratorConfig(ImmediateRequestGenerator irGen) {
+        CountlyConfig cc = createBaseConfig();
         cc.immediateRequestGenerator = irGen;
-
-        if (enableServerConfig) {
-            cc.enableServerConfiguration();
-        }
-
-        return cc;
-    }
-
-    public static CountlyConfig createVariantConfig(ImmediateRequestGenerator irGen) {
-        CountlyConfig cc = (new CountlyConfig((Application) ApplicationProvider.getApplicationContext(), commonAppKey, commonURL))
-            .setDeviceId(commonDeviceId)
-            .setLoggingEnabled(true)
-            .enableCrashReporting();
-
-        cc.immediateRequestGenerator = irGen;
-
         return cc;
     }
 
     public static CountlyConfig createConsentCountlyConfig(boolean requiresConsent, String[] givenConsent, ModuleBase testModuleListener, RequestQueueProvider rqp) {
-        CountlyConfig cc = (new CountlyConfig((Application) ApplicationProvider.getApplicationContext(), commonAppKey, commonURL))
-            .setDeviceId(commonDeviceId)
-            .setLoggingEnabled(true)
-            .enableCrashReporting()
-            .setRequiresConsent(requiresConsent)
-            .setConsentEnabled(givenConsent);
+        CountlyConfig cc = createBaseConfig();
+        cc.setRequiresConsent(requiresConsent)
+            .setConsentEnabled(givenConsent)
+            .disableHealthCheck();//mocked tests fail without disabling this
         cc.testModuleListener = testModuleListener;
         cc.requestQueueProvider = rqp;
+        cc.immediateRequestGenerator = new ImmediateRequestGenerator() {
+            @Override public ImmediateRequestI CreateImmediateRequestMaker() {
+                return (requestData, customEndpoint, cp, requestShouldBeDelayed, networkingIsEnabled, callback, log) -> {
+                };
+            }
 
+            @Override public ImmediateRequestI CreatePreflightRequestMaker() {
+                return (requestData, customEndpoint, cp, requestShouldBeDelayed, networkingIsEnabled, callback, log) -> {
+                };
+            }
+        };
         return cc;
     }
 
@@ -94,43 +85,72 @@ public class TestUtils {
     }
 
     public static CountlyConfig createAttributionCountlyConfig(boolean requiresConsent, String[] givenConsent, ModuleBase testModuleListener, RequestQueueProvider rqp, String daType, String daValue, Map<String, String> iaValues) {
-        CountlyConfig cc = (new CountlyConfig((Application) ApplicationProvider.getApplicationContext(), commonAppKey, commonURL))
-            .setDeviceId(commonDeviceId)
-            .setLoggingEnabled(true)
-            .enableCrashReporting()
-            .setDirectAttribution(daType, daValue)
+        CountlyConfig cc = createBaseConfig();
+        cc.setDirectAttribution(daType, daValue)
             .setIndirectAttribution(iaValues)
             .setRequiresConsent(requiresConsent)
-            .setConsentEnabled(givenConsent);
+            .setConsentEnabled(givenConsent)
+            .disableHealthCheck();//mocked tests fail without disabling this
         cc.testModuleListener = testModuleListener;
         cc.requestQueueProvider = rqp;
+        cc.immediateRequestGenerator = new ImmediateRequestGenerator() {
+            @Override public ImmediateRequestI CreateImmediateRequestMaker() {
+                return (requestData, customEndpoint, cp, requestShouldBeDelayed, networkingIsEnabled, callback, log) -> {
+                };
+            }
+
+            @Override public ImmediateRequestI CreatePreflightRequestMaker() {
+                return (requestData, customEndpoint, cp, requestShouldBeDelayed, networkingIsEnabled, callback, log) -> {
+                };
+            }
+        };
         return cc;
     }
 
-    public static CountlyConfig createViewCountlyConfig(boolean orientationTracking, boolean useShortNames, boolean automaticViewTracking, SafeIDGenerator safeViewIDGenerator, Map<String, Object> autoViewSegms) {
-        CountlyConfig cc = (new CountlyConfig((Application) ApplicationProvider.getApplicationContext(), commonAppKey, commonURL))
-            .setDeviceId(commonDeviceId)
-            .setLoggingEnabled(true)
-            .enableCrashReporting()
-            .setTrackOrientationChanges(orientationTracking);
+    public static CountlyConfig createViewCountlyConfig(boolean orientationTracking, boolean useShortNames, boolean automaticViewTracking, SafeIDGenerator safeViewIDGenerator, Map<String, Object> globalViewSegms) {
+        CountlyConfig cc = createBaseConfig();
+        cc.setTrackOrientationChanges(orientationTracking);
 
-        cc.setAutoTrackingUseShortName(useShortNames);
+        if (useShortNames) {
+            cc.enableAutomaticViewShortNames();
+        }
+
         cc.safeViewIDGenerator = safeViewIDGenerator;
-        cc.setAutomaticViewSegmentation(autoViewSegms);
-        cc.setViewTracking(automaticViewTracking);
+        cc.setGlobalViewSegmentation(globalViewSegms);
+        if (automaticViewTracking) {
+            cc.enableAutomaticViewTracking();
+        }
         return cc;
     }
 
     public static CountlyConfig createScenarioEventIDConfig(SafeIDGenerator safeViewIDGenerator, SafeIDGenerator safeEventIDGenerator) {
-        CountlyConfig cc = (new CountlyConfig((Application) ApplicationProvider.getApplicationContext(), commonAppKey, commonURL))
+        CountlyConfig cc = createBaseConfig();
+
+        cc.enableAutomaticViewShortNames();
+        cc.safeViewIDGenerator = safeViewIDGenerator;
+        cc.safeEventIDGenerator = safeEventIDGenerator;
+        return cc;
+    }
+
+    public static CountlyConfig createBaseConfig() {
+        return createBaseConfig(commonDeviceId);
+    }
+
+    public static CountlyConfig createBaseConfig(String deviceId) {
+        CountlyConfig cc = new CountlyConfig(getApplication(), commonAppKey, commonURL)
+            .setDeviceId(deviceId)
+            .setLoggingEnabled(true)
+            .enableCrashReporting();
+
+        return cc;
+    }
+
+    public static CountlyConfig createBaseConfig(Context context) {
+        CountlyConfig cc = new CountlyConfig(context, commonAppKey, commonURL)
             .setDeviceId(commonDeviceId)
             .setLoggingEnabled(true)
             .enableCrashReporting();
 
-        cc.setAutoTrackingUseShortName(true);
-        cc.setViewTracking(true);
-        cc.safeViewIDGenerator = safeViewIDGenerator;
-        cc.safeEventIDGenerator = safeEventIDGenerator;
         return cc;
     }
 
@@ -192,40 +212,6 @@ public class TestUtils {
         countly.requestQueueProvider = rqp;
 
         return rqp;
-    }
-
-    public static Map<String, Object> combineSegmentation(Event event) {
-        return combineSegmentation(event.segmentation, event.segmentationInt, event.segmentationDouble, event.segmentationBoolean);
-    }
-
-    public static Map<String, Object> combineSegmentation(Map<String, String> sString, Map<String, Integer> sInteger, Map<String, Double> sDouble, Map<String, Boolean> sBoolean) {
-        Map<String, Object> res = new HashMap<>();
-
-        if (sString != null) {
-            for (Map.Entry<String, String> pair : sString.entrySet()) {
-                res.put(pair.getKey(), pair.getValue());
-            }
-        }
-
-        if (sInteger != null) {
-            for (Map.Entry<String, Integer> pair : sInteger.entrySet()) {
-                res.put(pair.getKey(), pair.getValue());
-            }
-        }
-
-        if (sDouble != null) {
-            for (Map.Entry<String, Double> pair : sDouble.entrySet()) {
-                res.put(pair.getKey(), pair.getValue());
-            }
-        }
-
-        if (sBoolean != null) {
-            for (Map.Entry<String, Boolean> pair : sBoolean.entrySet()) {
-                res.put(pair.getKey(), pair.getValue());
-            }
-        }
-
-        return res;
     }
 
     @SuppressWarnings("InfiniteRecursion")
@@ -392,6 +378,10 @@ public class TestUtils {
         validateRecordEventInternalMock(ep, eventKey, segmentation, 1, 0.0, 0.0, null, idOverride, index, interactionCount);
     }
 
+    public static void validateRecordEventInternalMock(EventProvider ep, String eventKey, double duration, Map<String, Object> segmentation, String idOverride, int index, Integer interactionCount) {
+        validateRecordEventInternalMock(ep, eventKey, segmentation, 1, 0.0, duration, null, idOverride, index, interactionCount);
+    }
+
     public static void validateRecordEventInternalMockInteractions(EventProvider ep, int interactionCount) {
         ArgumentCaptor<String> arg1 = ArgumentCaptor.forClass(String.class);
         ArgumentCaptor<Map> arg2 = ArgumentCaptor.forClass(Map.class);
@@ -415,6 +405,7 @@ public class TestUtils {
         ArgumentCaptor<UtilsTime.Instant> arg6 = ArgumentCaptor.forClass(UtilsTime.Instant.class);
         ArgumentCaptor<String> arg7 = ArgumentCaptor.forClass(String.class);
         verify(ep, times(interactionCount)).recordEventInternal(arg1.capture(), arg2.capture(), arg3.capture(), arg4.capture(), arg5.capture(), arg6.capture(), arg7.capture());
+        //verify(ep).recordEventInternal(arg1.capture(), arg2.capture(), arg3.capture(), arg4.capture(), arg5.capture(), arg6.capture(), arg7.capture());
 
         if (interactionCount == 0) {
             return;
@@ -464,6 +455,10 @@ public class TestUtils {
     }
 
     public static void verifyBeginSessionNotCalled(RequestQueueProvider requestQueueProvider) {
+        verifyBeginSessionTimes(requestQueueProvider, 0);
+    }
+
+    public static void verifyBeginSessionTimes(RequestQueueProvider requestQueueProvider, int count) {
         ArgumentCaptor<Boolean> arg1 = ArgumentCaptor.forClass(Boolean.class);
         ArgumentCaptor<String> arg2 = ArgumentCaptor.forClass(String.class);
         ArgumentCaptor<String> arg3 = ArgumentCaptor.forClass(String.class);
@@ -471,7 +466,7 @@ public class TestUtils {
         ArgumentCaptor<String> arg5 = ArgumentCaptor.forClass(String.class);
         ArgumentCaptor<String> arg6 = ArgumentCaptor.forClass(String.class);
 
-        verify(requestQueueProvider, never()).beginSession(arg1.capture(), arg2.capture(), arg3.capture(), arg4.capture(), arg5.capture(), arg6.capture());
+        verify(requestQueueProvider, count == 0 ? never() : times(count)).beginSession(arg1.capture(), arg2.capture(), arg3.capture(), arg4.capture(), arg5.capture(), arg6.capture());
     }
 
     public static void verifyBeginSessionValues(RequestQueueProvider requestQueueProvider, Boolean v1, String v2, String v3, String v4, String v5) {
@@ -494,5 +489,230 @@ public class TestUtils {
     public static void verifyCurrentPreviousViewID(ModuleViews mv, String current, String previous) {
         Assert.assertEquals(current, mv.getCurrentViewId());
         Assert.assertEquals(previous, mv.getPreviousViewId());
+    }
+
+    protected static CountlyStore getCountlyStore() {
+        return new CountlyStore(getContext(), mock(ModuleLog.class), false);
+    }
+
+    /**
+     * Get current request queue from target folder
+     *
+     * @return array of request params
+     */
+    protected static @NonNull Map<String, String>[] getCurrentRQ() {
+        return getCurrentRQ("");
+    }
+
+    /**
+     * Get current request queue from target folder
+     *
+     * @param filter Filter by given string
+     * @return array of request params
+     */
+    protected static @NonNull Map<String, String>[] getCurrentRQ(String filter) {
+        //get all request files from target folder
+        String[] requests = getCountlyStore().getRequests();
+        //create array of request params
+        Map<String, String>[] resultMapArray = new ConcurrentHashMap[requests.length];
+
+        for (int i = 0; i < requests.length; i++) {
+            if (!requests[i].contains(filter)) {
+                continue;
+            }
+
+            String[] params = requests[i].split("&");
+
+            Map<String, String> paramMap = new ConcurrentHashMap<>();
+            for (String param : params) {
+                String[] pair = param.split("=");
+                paramMap.put(UtilsNetworking.urlDecodeString(pair[0]), pair.length == 1 ? "" : UtilsNetworking.urlDecodeString(pair[1]));
+            }
+            resultMapArray[i] = paramMap;
+        }
+
+        return resultMapArray;
+    }
+
+    protected static void removeRequestContains(String search) {
+        for (String request : getCountlyStore().getRequests()) {
+            if (request.contains(search)) {
+                getCountlyStore().removeRequest(request);
+            }
+        }
+    }
+
+    protected static Map<String, Object> map(Object... args) {
+        Map<String, Object> map = new ConcurrentHashMap<>();
+
+        if (args.length < 1) {
+            return map;
+        }
+
+        if (args.length % 2 != 0) {
+            return map;
+        }
+
+        for (int a = 0; a < args.length; a += 2) {
+            if (args[a] != null && args[a + 1] != null) {
+                map.put(args[a].toString(), args[a + 1]);
+            }
+        }
+        return map;
+    }
+
+    protected static JSONObject json(Object... args) {
+        return new JSONObject(TestUtils.map(args));
+    }
+
+    public static Context getContext() {
+        return ApplicationProvider.getApplicationContext();
+    }
+
+    public static Application getApplication() {
+        return (Application) getContext();
+    }
+
+    /**
+     * Validate sdk identity params which are sdk version and name
+     *
+     * @param params params to validate
+     */
+    public static void validateSdkIdentityParams(Map<String, String> params) {
+        Assert.assertEquals(SDK_VERSION, params.get("sdk_version"));
+        Assert.assertEquals(SDK_NAME, params.get("sdk_name"));
+    }
+
+    public static void validateRequiredParams(@NonNull Map<String, String> params) {
+        validateRequiredParams(params, commonDeviceId);
+    }
+
+    public static void validateRequiredParams(Map<String, String> params, String deviceId) {
+        int hour = Integer.parseInt(params.get("hour"));
+        int dow = Integer.parseInt(params.get("dow"));
+        int tz = Integer.parseInt(params.get("tz"));
+
+        validateSdkIdentityParams(params);
+        Assert.assertEquals(deviceId, params.get("device_id"));
+        Assert.assertEquals(commonAppKey, params.get("app_key"));
+        Assert.assertEquals(Countly.DEFAULT_APP_VERSION, params.get("av"));
+        Assert.assertTrue(Long.parseLong(params.get("timestamp")) > 0);
+        Assert.assertTrue(hour >= 0 && hour < 24);
+        Assert.assertTrue(dow >= 0 && dow < 7);
+        Assert.assertTrue(tz >= -720 && tz <= 840);
+    }
+
+    /**
+     * Ignore JSONException thrown by JSONObject.put
+     *
+     * @param json target json object
+     * @param key key to put
+     * @param value value to put
+     */
+    protected static void put(JSONObject json, String key, Object value) {
+        try {
+            json.put(key, value);
+        } catch (JSONException ignored) {
+        }
+    }
+
+    public static void assertQueueSizes(int rqSize, int eqSize, CountlyStore cs) {
+        Assert.assertEquals(rqSize, cs.getRequests().length);
+        Assert.assertEquals(eqSize, cs.getEventQueueSize());
+    }
+
+    protected static String generateRandomString(int length) {
+        byte[] array = new byte[length];
+        new Random().nextBytes(array);
+
+        return new String(array, java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    protected static void validateRequest(String deviceId, Map<String, Object> expectedExtras, int idx) {
+        Map<String, String> request = getCurrentRQ()[idx];
+
+        validateRequiredParams(getCurrentRQ()[idx], deviceId);
+        for (Map.Entry<String, Object> entry : expectedExtras.entrySet()) {
+            if (entry.getValue() instanceof Map) {
+                assertEqualsMap((Map<String, Object>) entry.getValue(), parseMap(request.get(entry.getKey())));
+            } else {
+                Assert.assertEquals(entry.getValue(), request.get(entry.getKey()));
+            }
+        }
+    }
+
+    private static Map<String, Object> parseMap(String mapCandidate) {
+        Map<String, Object> map = new ConcurrentHashMap<>();
+        try {
+            JSONObject json = new JSONObject(mapCandidate);
+            Iterator<String> keys = json.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                map.put(key, json.get(key));
+            }
+        } catch (JSONException e) {
+            Assert.fail(e.getMessage());
+        }
+
+        return map;
+    }
+
+    protected static void assertArraysEquals(Object arr1, Object arr2) {
+        // Check if both are arrays
+        if (!arr1.getClass().isArray() || !arr2.getClass().isArray()) {
+            Assert.fail("Both parameters must be arrays.");
+        }
+
+        // Handle primitive arrays
+        if (arr1 instanceof int[] && arr2 instanceof int[]) {
+            Assert.assertTrue(Arrays.equals((int[]) arr1, (int[]) arr2));
+        } else if (arr1 instanceof long[] && arr2 instanceof long[]) {
+            Assert.assertTrue(Arrays.equals((long[]) arr1, (long[]) arr2));
+        } else if (arr1 instanceof double[] && arr2 instanceof double[]) {
+            Assert.assertTrue(Arrays.equals((double[]) arr1, (double[]) arr2));
+        } else if (arr1 instanceof float[] && arr2 instanceof float[]) {
+            Assert.assertTrue(Arrays.equals((float[]) arr1, (float[]) arr2));
+        } else if (arr1 instanceof char[] && arr2 instanceof char[]) {
+            Assert.assertTrue(Arrays.equals((char[]) arr1, (char[]) arr2));
+        } else if (arr1 instanceof byte[] && arr2 instanceof byte[]) {
+            Assert.assertTrue(Arrays.equals((byte[]) arr1, (byte[]) arr2));
+        } else if (arr1 instanceof short[] && arr2 instanceof short[]) {
+            Assert.assertTrue(Arrays.equals((short[]) arr1, (short[]) arr2));
+        } else if (arr1 instanceof boolean[] && arr2 instanceof boolean[]) {
+            Assert.assertTrue(Arrays.equals((boolean[]) arr1, (boolean[]) arr2));
+        }
+        // Handle reference type arrays (like String[], Object[])
+        else if (arr1 instanceof Object[] && arr2 instanceof Object[]) {
+            Assert.assertTrue(Arrays.equals((Object[]) arr1, (Object[]) arr2));
+        }
+        // If the arrays are of different types
+        else {
+            Assert.fail("Array types do not match.");
+        }
+    }
+
+    protected static void assertEqualsMap(Map<String, Object> map1, Map<String, Object> map2) {
+        Assert.assertEquals(map1.size(), map2.size());
+        for (Map.Entry<String, Object> entry : map1.entrySet()) {
+            if (entry.getValue().getClass().isArray()) {
+                assertArraysEquals(entry.getValue(), map2.get(entry.getKey()));
+            } else {
+                Assert.assertEquals(entry.getValue(), map2.get(entry.getKey()));
+            }
+        }
+    }
+
+    protected static void assertRQSize(int size) {
+        Assert.assertEquals(size, getCurrentRQ().length);
+    }
+
+    static SafeIDGenerator incrementalViewIdGenerator() {
+        AtomicInteger counter = new AtomicInteger(0);
+        return () -> "idv" + counter.incrementAndGet();
+    }
+
+    static SafeIDGenerator incrementalEventIdGenerator() {
+        AtomicInteger counter = new AtomicInteger(0);
+        return () -> "ide" + counter.incrementAndGet();
     }
 }

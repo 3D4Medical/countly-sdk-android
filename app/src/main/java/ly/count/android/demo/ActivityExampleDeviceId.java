@@ -1,6 +1,5 @@
 package ly.count.android.demo;
 
-import android.content.res.Configuration;
 import android.os.Bundle;
 import android.view.View;
 
@@ -35,23 +34,5 @@ public class ActivityExampleDeviceId extends AppCompatActivity {
         Countly.sharedInstance().deviceId().enableTemporaryIdMode();
         //give all consents after entering temporary device ID mode (that removes all consent)
         Countly.sharedInstance().consent().giveConsentAll();
-    }
-
-    @Override
-    public void onStart() {
-        super.onStart();
-        Countly.sharedInstance().onStart(this);
-    }
-
-    @Override
-    public void onStop() {
-        Countly.sharedInstance().onStop();
-        super.onStop();
-    }
-
-    @Override
-    public void onConfigurationChanged(Configuration newConfig) {
-        super.onConfigurationChanged(newConfig);
-        Countly.sharedInstance().onConfigurationChanged(newConfig);
     }
 }

@@ -1,18 +1,15 @@
 package ly.count.android.demo;
 
 import android.app.Activity;
-import android.content.res.Configuration;
 import android.os.Bundle;
+import android.util.Log;
 import android.view.View;
-
+import android.widget.Toast;
 import androidx.appcompat.app.AppCompatActivity;
-
-import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import ly.count.android.sdk.AttributionIndirectKey;
 import ly.count.android.sdk.Countly;
-import ly.count.android.sdk.CountlyConfig;
-import ly.count.android.sdk.DeviceIdType;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -28,34 +25,18 @@ public class ActivityExampleOthers extends AppCompatActivity {
         setContentView(R.layout.activity_example_others);
     }
 
-    public void onClickViewOther05(View v) {
-        //set user location
-        String countryCode = "us";
-        String city = "Höuston";
-        String latitude = "29.634933";
-        String longitude = "-95.220255";
-        String ipAddress = null;
-
-        Countly.sharedInstance().location().setLocation(countryCode, city, latitude + "," + longitude, ipAddress);
-    }
-
-    public void onClickViewOther06(View v) {
-        //disable location
-        Countly.sharedInstance().location().disableLocation();
-    }
-
-    public void onClickViewOther08(View v) {
-        //Clearing request queue
+    public void onClickClearRequestQueue(View v) {
         Countly.sharedInstance().requestQueue().flushQueues();
+        Toast.makeText(this, "Request queue cleared", Toast.LENGTH_SHORT).show();
     }
 
-    public void onClickViewOther10(View v) {
-        //Doing internally stored requests
+    public void onClickSendStoredRequests(View v) {
         Countly.sharedInstance().requestQueue().attemptToSendStoredRequests();
+        Toast.makeText(this, "Sending stored requests", Toast.LENGTH_SHORT).show();
     }
 
     public void onAddDirectRequestClick(View v) {
-        Map<String, String> requestMap = new HashMap<>();
+        Map<String, String> requestMap = new ConcurrentHashMap<>();
         requestMap.put("city", "Istanbul");
         requestMap.put("country_code", "TR");
         requestMap.put("ip_address", "41.0082,28.9784");
@@ -69,18 +50,18 @@ public class ActivityExampleOthers extends AppCompatActivity {
 
             JSONObject ffJson = new JSONObject();
             ffJson.putOpt("type", "FF");
-            ffJson.putOpt("start_time", 123456789);
-            ffJson.putOpt("end_time", 123456789);
+            ffJson.putOpt("start_time", 123_456_789);
+            ffJson.putOpt("end_time", 123_456_789);
 
             JSONObject skipJson = new JSONObject();
             skipJson.putOpt("type", "skip");
-            skipJson.putOpt("start_time", 123456789);
-            skipJson.putOpt("end_time", 123456789);
+            skipJson.putOpt("start_time", 123_456_789);
+            skipJson.putOpt("end_time", 123_456_789);
 
             JSONObject resumeJson = new JSONObject();
             resumeJson.putOpt("type", "resume_play");
-            resumeJson.putOpt("start_time", 123456789);
-            resumeJson.putOpt("end_time", 123456789);
+            resumeJson.putOpt("start_time", 123_456_789);
+            resumeJson.putOpt("end_time", 123_456_789);
 
             JSONArray trickPlay = new JSONArray();
             trickPlay.put(ffJson);
@@ -95,56 +76,31 @@ public class ActivityExampleOthers extends AppCompatActivity {
             events.put(event);
             requestMap.put("events", events.toString());
         } catch (JSONException e) {
-            e.printStackTrace();
+            Log.e("Countly", "Failed to create JSON object", e);
         }
         Countly.sharedInstance().requestQueue().addDirectRequest(requestMap);
+        Toast.makeText(this, "Direct request added", Toast.LENGTH_SHORT).show();
     }
 
-    public void onClickTestcrashFilterSample(View v) {
+    public void onClickTestCrashFilterSample(View v) {
         Countly.sharedInstance().crashes().recordUnhandledException(new Throwable("A really secret exception"));
-    }
-
-    public void onClickRemoveAllConsent(View v) {
-        Countly.sharedInstance().consent().removeConsentAll();
-    }
-
-    public void onClickGiveAllConsent(View v) {
-        Countly.sharedInstance().consent().giveConsentAll();
+        Toast.makeText(this, "Secret crash recorded (should be filtered)", Toast.LENGTH_SHORT).show();
     }
 
     public void onClickReportDirectAttribution(View v) {
         Countly.sharedInstance().attribution().recordDirectAttribution("countly", "{'cid':'campaign_id', 'cuid':'campaign_user_id'}");
-    }
-
-    String GetAdvertisingID() {
-        return "12345";//this is only a dummy value
+        Toast.makeText(this, "Direct attribution reported", Toast.LENGTH_SHORT).show();
     }
 
     public void onClickReportIndirectAttribution(View v) {
-        Map<String, String> attributionValues = new HashMap<>();
-        attributionValues.put(AttributionIndirectKey.AdvertisingID, GetAdvertisingID());
+        Map<String, String> attributionValues = new ConcurrentHashMap<>();
+        attributionValues.put(AttributionIndirectKey.AdvertisingID, "12345");
         Countly.sharedInstance().attribution().recordIndirectAttribution(attributionValues);
+        Toast.makeText(this, "Indirect attribution reported", Toast.LENGTH_SHORT).show();
     }
 
     public void onClickAttributionTest(View v) {
         Countly.sharedInstance().attribution().recordDirectAttribution("_special_test", "{'test_object':'some value', 'other value':'123'}");
-    }
-
-    @Override
-    public void onStart() {
-        super.onStart();
-        Countly.sharedInstance().onStart(this);
-    }
-
-    @Override
-    public void onStop() {
-        Countly.sharedInstance().onStop();
-        super.onStop();
-    }
-
-    @Override
-    public void onConfigurationChanged(Configuration newConfig) {
-        super.onConfigurationChanged(newConfig);
-        Countly.sharedInstance().onConfigurationChanged(newConfig);
+        Toast.makeText(this, "Attribution test reported", Toast.LENGTH_SHORT).show();
     }
 }

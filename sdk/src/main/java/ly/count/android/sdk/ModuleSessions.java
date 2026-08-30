@@ -7,8 +7,9 @@ import java.util.Map;
 
 public class ModuleSessions extends ModuleBase {
     boolean manualSessionControlEnabled = false;
-    long prevSessionDurationStartTime_ = 0;
-
+    boolean manualSessionControlHybridModeEnabled = false;
+    long prevSessionDurationStartTime_ = System.currentTimeMillis();
+    boolean sessionRunning = false;
     final Sessions sessionInterface;
 
     @Nullable
@@ -25,6 +26,11 @@ public class ModuleSessions extends ModuleBase {
             L.d("[ModuleSessions] Enabling manual session control");
         }
 
+        manualSessionControlHybridModeEnabled = config.manualSessionControlHybridModeEnabled;
+        if (manualSessionControlHybridModeEnabled) {
+            L.d("[ModuleSessions] Enabling manual session control hybrid mode");
+        }
+
         if (config.disableUpdateSessionRequests) {
             L.d("[ModuleSessions] Disabling periodic session time updates");
             _cly.disableUpdateSessionRequests_ = config.disableUpdateSessionRequests;
@@ -36,66 +42,161 @@ public class ModuleSessions extends ModuleBase {
     void beginSessionInternal() {
         L.d("[ModuleSessions] 'beginSessionInternal'");
 
-        _cly.moduleViews.resetFirstView();//todo these scenarios need to be tested and validated
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.sessions)) {
+            return;
+        }
+
+        if (!configProvider.getSessionTrackingEnabled()) {
+            return;
+        }
+
+        if (sessionIsRunning()) {
+            L.w("[ModuleSessions] A session is already running, this 'beginSessionInternal' will be ignored");
+            healthTracker.logSessionStartedWhileRunning();
+            return;
+        }
 
         //prepare metrics
-        String preparedMetrics = deviceInfo.getMetrics(_cly.context_, deviceInfo, metricOverride);
+        String preparedMetrics = deviceInfo.getMetrics(_cly.context_, metricOverride, L);
+        sessionRunning = true;
+        prevSessionDurationStartTime_ = System.currentTimeMillis();
+        _cly.moduleUserProfile.saveInternal();
 
-        prevSessionDurationStartTime_ = System.nanoTime();
         requestQueueProvider.beginSession(_cly.moduleLocation.locationDisabled, _cly.moduleLocation.locationCountryCode, _cly.moduleLocation.locationCity, _cly.moduleLocation.locationGpsCoordinates, _cly.moduleLocation.locationIpAddress, preparedMetrics);
+
+        if (_cly.moduleViews.trackOrientationChanges) {
+            _cly.moduleViews.updateOrientation(_cly.context_.getResources().getConfiguration().orientation, true);
+        }
     }
 
     void updateSessionInternal() {
         L.d("[ModuleSessions] 'updateSessionInternal'");
 
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.sessions)) {
+            return;
+        }
+
+        if (!configProvider.getSessionTrackingEnabled()) {
+            return;
+        }
+
+        if (!sessionIsRunning()) {
+            L.w("[ModuleSessions] No session is running, this 'updateSessionInternal' will be ignored");
+            healthTracker.logSessionUpdatedWhileNotRunning();
+            return;
+        }
+
         if (!_cly.disableUpdateSessionRequests_) {
+            _cly.moduleUserProfile.saveInternal();
+
             requestQueueProvider.updateSession(roundedSecondsSinceLastSessionDurationUpdate());
         }
     }
 
-    /**
-     * @param deviceIdOverride used when switching deviceID to a different one and ending the previous session
-     */
-    void endSessionInternal(String deviceIdOverride) {
-        L.d("[ModuleSessions] 'endSessionInternal'");
+    void endSessionInternal(boolean checkConsent) {
+        L.d("[ModuleSessions] endSessionInternal, checkConsent:[" + checkConsent + "]");
+
+        if (checkConsent && !consentProvider.getConsent(Countly.CountlyFeatureNames.sessions)) {
+            return;
+        }
+
+        if (!configProvider.getSessionTrackingEnabled()) {
+            return;
+        }
+
+        if (!sessionIsRunning()) {
+            L.w("[ModuleSessions] No session is running, this 'endSessionInternal' will be ignored");
+            healthTracker.logSessionEndedWhileNotRunning();
+            return;
+        }
+
         _cly.moduleRequestQueue.sendEventsIfNeeded(true);
 
-        requestQueueProvider.endSession(roundedSecondsSinceLastSessionDurationUpdate(), deviceIdOverride);
-        prevSessionDurationStartTime_ = 0;
+        _cly.moduleUserProfile.saveInternal();
+
+        requestQueueProvider.endSession(roundedSecondsSinceLastSessionDurationUpdate());
+        sessionRunning = false;
+
+        _cly.moduleViews.resetFirstView();//todo these scenarios need to be tested and validated
+    }
+
+    void endSessionInternal() {
+        endSessionInternal(true);
+    }
+
+    /**
+     * If a session has been started and is still running
+     *
+     * @return
+     */
+    public boolean sessionIsRunning() {
+        //if the start timestamp is set then assume that the session is running
+        return sessionRunning;
     }
 
     /**
      * Calculates the unsent session duration in seconds, rounded to the nearest int.
      */
     int roundedSecondsSinceLastSessionDurationUpdate() {
-        final long currentTimestampInNanoseconds = System.nanoTime();
-        final long unsentSessionLengthInNanoseconds = currentTimestampInNanoseconds - prevSessionDurationStartTime_;
-        prevSessionDurationStartTime_ = currentTimestampInNanoseconds;
-        return (int) Math.round(unsentSessionLengthInNanoseconds / 1000000000.0d);
+        if (prevSessionDurationStartTime_ < 1) {
+            L.e("[ModuleSessions] roundedSecondsSinceLastSessionDurationUpdate, called with prevSessionDurationStartTime_ being less than 1, returning 0, values was:[" + prevSessionDurationStartTime_ + "]");
+            return 0;
+        }
+        final long currentTimestampInMilliseconds = System.currentTimeMillis();
+        final long unsentSessionLengthInMilliseconds = currentTimestampInMilliseconds - prevSessionDurationStartTime_;
+        prevSessionDurationStartTime_ = currentTimestampInMilliseconds;
+        int seconds = (int) Math.round(unsentSessionLengthInMilliseconds / 1_000.0d);
+
+        L.d("[ModuleSessions] roundedSecondsSinceLastSessionDurationUpdate, psds_:[" + prevSessionDurationStartTime_ + "], ctim:[" + currentTimestampInMilliseconds + "], uslim:[" + unsentSessionLengthInMilliseconds + "], uslim_s:[" + seconds + "]");
+        return seconds;
     }
 
     @Override
     void onConsentChanged(@NonNull final List<String> consentChangeDelta, final boolean newConsent, @NonNull final ModuleConsent.ConsentChangeSource changeSource) {
+        L.d("[ModuleSessions] onConsentChanged, consentChangeDelta:[" + consentChangeDelta + "], newConsent:[" + newConsent + "], changeSource:[" + changeSource + "]");
         if (consentChangeDelta.contains(Countly.CountlyFeatureNames.sessions)) {
             if (newConsent) {
-                //if consent was just given and manual sessions sessions are not enabled, start a session
-                if (!manualSessionControlEnabled) {
+                //if consent was just given and manual sessions sessions are not enabled, start a session if we are in the foreground
+                if (!manualSessionControlEnabled && _cly.config_.lifecycleObserver.LifeCycleAtleastStarted()) {
                     beginSessionInternal();
                 }
             } else {
+                L.d("[ModuleSessions] Ending session due to consent change");
                 if (!_cly.isBeginSessionSent) {
                     //if session consent was removed and first begins session was not sent
                     //that means that we might not have sent the initially given location information
-
                     _cly.moduleLocation.sendCurrentLocationIfValid();
+                }
+
+                if (sessionIsRunning()) {
+                    endSessionInternal(false);
+                } else {
+                    _cly.moduleViews.resetFirstView();
                 }
             }
         }
     }
 
     @Override
+    void initFinished(@NonNull CountlyConfig config) {
+        if (!manualSessionControlEnabled && _cly.config_.lifecycleObserver.LifeCycleAtleastStarted()) {
+            //start a session if we initialized in the foreground
+            beginSessionInternal();
+        }
+    }
+
+    @Override
     void halt() {
         prevSessionDurationStartTime_ = 0;
+        sessionRunning = false;
+    }
+
+    @Override
+    void deviceIdChanged(boolean withoutMerge) {
+        if (!manualSessionControlEnabled && withoutMerge && _cly.config_.lifecycleObserver.LifeCycleAtleastStarted()) {
+            L.d("[ModuleSessions] deviceIdChanged, automatic session control enabled and device id changed without merge, starting a new session");
+            beginSessionInternal();
+        }
     }
 
     public class Sessions {
@@ -121,6 +222,11 @@ public class ModuleSessions extends ModuleBase {
                     return;
                 }
 
+                if (manualSessionControlHybridModeEnabled) {
+                    L.w("[Sessions] 'updateSession' will be ignored since manual session control hybrid mode is enabled");
+                    return;
+                }
+
                 updateSessionInternal();
             }
         }
@@ -134,7 +240,7 @@ public class ModuleSessions extends ModuleBase {
                     return;
                 }
 
-                endSessionInternal(null);
+                endSessionInternal();
             }
         }
     }

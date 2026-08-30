@@ -61,14 +61,14 @@ public class CountlyPush {
     private static Application.ActivityLifecycleCallbacks callbacks = null;
     private static Activity activity = null;
 
-    private static CountlyConfigPush countlyConfigPush = null;
+    protected static CountlyConfigPush countlyConfigPush = null;
 
     static Integer notificationAccentColor = null;
 
     /**
      * Read & connection timeout for rich push media download
      */
-    static int MEDIA_DOWNLOAD_TIMEOUT = 15000;
+    static int MEDIA_DOWNLOAD_TIMEOUT = 15_000;
 
     /**
      * Maximum attempts to download a media for a rich push
@@ -233,7 +233,7 @@ public class CountlyPush {
     public static class ConsentBroadcastReceiver extends BroadcastReceiver {
         @Override
         public void onReceive(Context context, Intent broadcast) {
-            if (countlyConfigPush.mode != null && countlyConfigPush.provider != null && getPushConsent(context)) {
+            if (countlyConfigPush.provider != null && getPushConsent(context)) {
                 String token = getToken(context, countlyConfigPush.provider, Countly.sharedInstance().L);
                 if (token != null && !"".equals(token)) {
                     onTokenRefresh(token, countlyConfigPush.provider);
@@ -247,7 +247,7 @@ public class CountlyPush {
      *
      * @return token string or null if no token is currently available.
      */
-    private static String getToken(@Nullable Context context, @Nullable Countly.CountlyMessagingProvider prov, @Nullable ModuleLog L) {
+    private static String getToken(@Nullable Context context, @Nullable Countly.CountlyMessagingProvider prov, @NonNull ModuleLog L) {
         //todo this seems to be broken
         if (prov == Countly.CountlyMessagingProvider.FCM) {
             try {
@@ -417,7 +417,6 @@ public class CountlyPush {
             Button button = msg.buttons().get(i);
 
             pushActivityIntent = createPushActivityIntent(context, msg, notificationIntent, i + 1, allowedIntentClassNames, allowedIntentPackageNames);
-
             builder.addAction(button.icon(), button.title(), PendingIntent.getActivity(context, msg.hashCode() + i + 1, pushActivityIntent, Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0));
         }
 
@@ -439,11 +438,11 @@ public class CountlyPush {
                             .setBigContentTitle(msg.title())
                             .setSummaryText(msg.message()));
                     }
-                    manager.notify(msg.hashCode(), builder.build());
+                    manager.notify(msg.id().hashCode(), builder.build());
                 }
             }, 1);
         } else {
-            manager.notify(msg.hashCode(), builder.build());
+            manager.notify(msg.id().hashCode(), builder.build());
         }
 
         return Boolean.TRUE;
@@ -480,7 +479,7 @@ public class CountlyPush {
      * @param msg message to get information from
      * @return {@code Boolean.TRUE} if displayed successfully, {@code Boolean.FALSE} if cannot display now, {@code null} if message is not displayable as {@link Notification}
      */
-    public static Boolean displayDialog(@Nullable final Activity activity, @Nullable final Message msg) {
+    public static Boolean displayDialog(@NonNull final Activity activity, @NonNull final Message msg) {
         if (activity == null) {
             Countly.sharedInstance().L.e("[CountlyPush, displayDialog] Provided Activity was null, execution will stop");
             return false;
@@ -555,6 +554,11 @@ public class CountlyPush {
                                 msg.recordAction(activity, 0);
                                 dialog.dismiss();
 
+                                if (countlyConfigPush.notificationButtonURLHandler != null && countlyConfigPush.notificationButtonURLHandler.onClick(msg.link().toString(), activity)) {
+                                    Countly.sharedInstance().L.d("[CountlyPush, displayDialog] Link handled by custom URL handler, skipping default link opening.");
+                                    return;
+                                }
+
                                 try {
                                     Intent i = new Intent(Intent.ACTION_VIEW, msg.link());
                                     i.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -596,18 +600,25 @@ public class CountlyPush {
             DialogInterface.OnClickListener listener = new DialogInterface.OnClickListener() {
                 @Override
                 public void onClick(DialogInterface dialog, int which) {
+                    dialog.dismiss();
+
+                    boolean isPositiveButtonPressed = (which == DialogInterface.BUTTON_POSITIVE);
+                    if (countlyConfigPush.notificationButtonURLHandler != null && countlyConfigPush.notificationButtonURLHandler.onClick(msg.buttons().get(isPositiveButtonPressed ? 1 : 0).link().toString(), context)) {
+                        Countly.sharedInstance().L.d("[CountlyPush, dialog button onClick] Link handled by custom URL handler, skipping default link opening.");
+                        return;
+                    }
+
                     try {
-                        msg.recordAction(context, which == DialogInterface.BUTTON_POSITIVE ? 2 : 1);
-                        Intent intent = new Intent(Intent.ACTION_VIEW, msg.buttons().get(which == DialogInterface.BUTTON_POSITIVE ? 1 : 0).link());
+                        msg.recordAction(context, isPositiveButtonPressed ? 2 : 1);
+                        Intent intent = new Intent(Intent.ACTION_VIEW, msg.buttons().get(isPositiveButtonPressed ? 1 : 0).link());
                         Bundle bundle = new Bundle();
                         bundle.putParcelable(EXTRA_MESSAGE, msg);
                         intent.putExtra(EXTRA_MESSAGE, bundle);
-                        intent.putExtra(EXTRA_ACTION_INDEX, which == DialogInterface.BUTTON_POSITIVE ? 2 : 1);
+                        intent.putExtra(EXTRA_ACTION_INDEX, isPositiveButtonPressed ? 2 : 1);
                         context.startActivity(intent);
                     } catch (Exception ex) {
-                        Countly.sharedInstance().L.e("[CountlyPush, dialog button onClick] Encountered issue while clicking on button #[" + which + "] [" + ex.toString() + "]");
+                        Countly.sharedInstance().L.e("[CountlyPush, dialog button onClick] Encountered issue while clicking on button #[" + which + "] [" + ex + "]");
                     }
-                    dialog.dismiss();
                 }
             };
             builder.setNeutralButton(msg.buttons().get(0).title(), listener);
@@ -660,8 +671,8 @@ public class CountlyPush {
             return;
         }
 
-        Countly.sharedInstance().L.i("[CountlyPush, onTokenRefresh] Refreshing FCM push token, with mode: [" + countlyConfigPush.mode + "] for [" + provider + "]");
-        Countly.sharedInstance().onRegistrationId(token, countlyConfigPush.mode, provider);
+        Countly.sharedInstance().L.i("[CountlyPush, onTokenRefresh] Refreshing FCM push token, with for [" + provider + "]");
+        Countly.sharedInstance().onRegistrationId(token, provider);
     }
 
     static final String FIREBASE_MESSAGING_CLASS = "com.google.firebase.messaging.FirebaseMessaging";
@@ -693,7 +704,7 @@ public class CountlyPush {
      * @deprecated use 'CountlyConfigPush' object to init Countly Push: 'init(CountlyConfigPush countlyConfigPush)'.
      */
     public static void init(@Nullable final Application application, @Nullable Countly.CountlyMessagingMode mode, @Nullable Countly.CountlyMessagingProvider preferredProvider) throws IllegalStateException {
-        CountlyConfigPush countlyConfigPush = new CountlyConfigPush(application, mode)
+        CountlyConfigPush countlyConfigPush = new CountlyConfigPush(application)
             .setProvider(preferredProvider);
         init(countlyConfigPush);
     }
@@ -710,7 +721,7 @@ public class CountlyPush {
             return;
         }
 
-        Countly.sharedInstance().L.i("[CountlyPush, init] Initializing Countly Push, App:[" + (countlyConfigPush.application != null) + "], mode:[" + countlyConfigPush.mode + "] provider:[" + countlyConfigPush.provider + "]");
+        Countly.sharedInstance().L.i("[CountlyPush, init] Initializing Countly Push, App:[" + (countlyConfigPush.application != null) + "], provider:[" + countlyConfigPush.provider + "]");
 
         if (countlyConfigPush.application == null) {
             throw new IllegalStateException("Non 'null' application must be provided!");
@@ -742,7 +753,6 @@ public class CountlyPush {
             return;
         }
 
-        CountlyStore.cacheLastMessagingMode(countlyConfigPush.mode == Countly.CountlyMessagingMode.TEST ? 0 : 1, countlyConfigPush.application);
         CountlyStore.storeMessagingProvider(countlyConfigPush.provider == Countly.CountlyMessagingProvider.FCM ? 1 : 2, countlyConfigPush.application);
 
         if (callbacks == null) {
@@ -785,7 +795,11 @@ public class CountlyPush {
             IntentFilter filter = new IntentFilter();
             filter.addAction(Countly.CONSENT_BROADCAST);
             BroadcastReceiver consentReceiver = new ConsentBroadcastReceiver();
-            countlyConfigPush.application.registerReceiver(consentReceiver, filter, countlyConfigPush.application.getPackageName() + COUNTLY_BROADCAST_PERMISSION_POSTFIX, null);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                countlyConfigPush.application.registerReceiver(consentReceiver, filter, countlyConfigPush.application.getPackageName() + COUNTLY_BROADCAST_PERMISSION_POSTFIX, null, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                countlyConfigPush.application.registerReceiver(consentReceiver, filter, countlyConfigPush.application.getPackageName() + COUNTLY_BROADCAST_PERMISSION_POSTFIX, null);
+            }
         }
 
         if (countlyConfigPush.provider == Countly.CountlyMessagingProvider.HMS && getPushConsent(countlyConfigPush.application)) {
@@ -838,9 +852,11 @@ public class CountlyPush {
      * -1 - no data / no init has happened
      * 0 - test mode
      * 1 - production mode
+     *
+     * @deprecated this call will always return "0". It should not be used anymore. There is no need for it
      */
     public static int getLastMessagingMethod(Context context) {
-        return CountlyStore.getLastMessagingMode(context);
+        return 0;
     }
 
     public static void setNotificationAccentColor(int alpha, int red, int green, int blue) {
@@ -885,7 +901,7 @@ public class CountlyPush {
     private static void loadImage(@NonNull final Context context, @NonNull final Message msg, @NonNull final BitmapCallback callback, final int attempt) {
         Utils.runInBackground(new Runnable() {
             @Override public void run() {
-                final Bitmap[] bitmap = new Bitmap[] { null };
+                final Bitmap[] bitmap = { null };
 
                 if (msg.media() != null) {
                     HttpURLConnection connection = null;

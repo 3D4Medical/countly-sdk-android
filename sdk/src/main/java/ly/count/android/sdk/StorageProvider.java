@@ -2,9 +2,7 @@ package ly.count.android.sdk;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
-import java.util.Collection;
 import java.util.List;
-import java.util.Map;
 
 interface StorageProvider {
     String[] getRequests();
@@ -23,9 +21,11 @@ interface StorageProvider {
 
     void replaceRequestList(final List<String> newConns);
 
-    void removeEvents(final Collection<Event> eventsToRemove);
+    void removeEvents(final List<Event> eventsToRemove);
 
     int getEventQueueSize();
+
+    int getMaxRequestQueueSize();
 
     String getEventsForRequestAndEmptyEventQueue();
 
@@ -61,4 +61,8 @@ interface StorageProvider {
     void setDataSchemaVersion(int version);
 
     boolean anythingSetInStorage();
+
+    @NonNull String getHealthCheckCounterState();
+
+    void setHealthCheckCounterState(String counterState);
 }

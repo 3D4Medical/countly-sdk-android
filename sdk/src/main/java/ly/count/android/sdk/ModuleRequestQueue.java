@@ -7,7 +7,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import org.json.JSONObject;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class ModuleRequestQueue extends ModuleBase implements BaseInfoProvider {
     RequestQueue requestQueueInterface;
@@ -27,11 +27,11 @@ public class ModuleRequestQueue extends ModuleBase implements BaseInfoProvider {
     static final String SDK_VERSION_KEY = "sdk_version";
     static final String SDK_NAME_KEY = "sdk_name";
     static final String DEVICE_ID_KEY = "device_id";
-    static final String OVVERIDE_KEY = "override_id";
     static final String OLD_DEVICE_ID_KEY = "old_device_id";
     static final String CHECKSUM_KEY = "checksum";
     static final String CHECKSUM_256_KEY = "checksum256";
-    String[] preDefinedKeys = new String[] { APP_KEY_KEY, HOUR_KEY, DOW_KEY, TZ_KEY, SDK_VERSION_KEY, SDK_NAME_KEY, DEVICE_ID_KEY, OVVERIDE_KEY, OLD_DEVICE_ID_KEY, CHECKSUM_KEY, CHECKSUM_256_KEY };
+
+    String[] preDefinedKeys = { APP_KEY_KEY, HOUR_KEY, DOW_KEY, TZ_KEY, SDK_VERSION_KEY, SDK_NAME_KEY, DEVICE_ID_KEY, OLD_DEVICE_ID_KEY, CHECKSUM_KEY, CHECKSUM_256_KEY };
 
     ModuleRequestQueue(@NonNull Countly cly, @NonNull CountlyConfig config) {
         super(cly, config);
@@ -71,8 +71,15 @@ public class ModuleRequestQueue extends ModuleBase implements BaseInfoProvider {
         try {
             List<String> filteredRequests = new ArrayList<>();
 
-            if (storedRequests == null || targetAppKey == null) {
+            if (storedRequests == null) {
                 //early abort
+                L.w("[ModuleRequestQueue] requestQueueReplaceWithAppKey, stopping replacing due to stored requests being 'null'");
+                return filteredRequests;
+            }
+
+            if (targetAppKey == null || targetAppKey.isEmpty()) {
+                //early abort
+                L.w("[ModuleRequestQueue] requestQueueReplaceWithAppKey, stopping replacing due to target app key being 'null' or empty string");
                 return filteredRequests;
             }
 
@@ -131,7 +138,7 @@ public class ModuleRequestQueue extends ModuleBase implements BaseInfoProvider {
             }
 
             if (!storedRequest.contains(searchablePart)) {
-                L.d("[ModuleRequestQueue], requestQueueEraseAppKeysRequests, Found a entry to remove: [" + storedRequest + "]");
+                L.d("[ModuleRequestQueue] requestQueueEraseAppKeysRequests, Found a entry to remove: [" + storedRequest + "]");
             } else {
                 filteredRequests.add(storedRequest);
             }
@@ -145,11 +152,30 @@ public class ModuleRequestQueue extends ModuleBase implements BaseInfoProvider {
      * They will be sent either if the exceed the Threshold size or if their sending is forced
      */
     protected void sendEventsIfNeeded(boolean forceSendingEvents) {
-        int eventsInEventQueue = storageProvider.getEventQueueSize();
-        L.v("[Countly] forceSendingEvents, forced:[" + forceSendingEvents + "], event count:[" + eventsInEventQueue + "]");
+        sendEventsIfNeeded(forceSendingEvents, false);
+    }
 
-        if ((forceSendingEvents && eventsInEventQueue > 0) || eventsInEventQueue >= Countly.EVENT_QUEUE_SIZE_THRESHOLD) {
-            requestQueueProvider.recordEvents(storageProvider.getEventsForRequestAndEmptyEventQueue());
+    /**
+     * Check if events from event queue need to be added to the request queue
+     * They will be sent either if they exceed the Threshold size or if their sending is forced
+     */
+    protected void sendEventsIfNeeded(boolean forceSendingEvents, boolean triggerRefreshContentZone) {
+        int eventsInEventQueue = storageProvider.getEventQueueSize();
+        L.v("[ModuleRequestQueue] forceSendingEvents, forced:[" + forceSendingEvents + "], event count:[" + eventsInEventQueue + "]");
+
+        InternalRequestCallback callback = null;
+        if (triggerRefreshContentZone) {
+            callback = new InternalRequestCallback() {
+                @Override public void onRequestCompleted(String response, boolean success) {
+                    if (success) {
+                        _cly.moduleContent.refreshContentZoneInternal(false);
+                    }
+                }
+            };
+        }
+
+        if ((forceSendingEvents && eventsInEventQueue > 0) || eventsInEventQueue >= _cly.EVENT_QUEUE_SIZE_THRESHOLD) {
+            requestQueueProvider.recordEvents(storageProvider.getEventsForRequestAndEmptyEventQueue(), callback);
         }
     }
 
@@ -179,20 +205,10 @@ public class ModuleRequestQueue extends ModuleBase implements BaseInfoProvider {
     public void flushQueuesInternal() {
         CountlyStore store = _cly.countlyStore;
 
-        int count = 0;
+        final String[] storedRequests = store.getRequests();
+        store.replaceRequests(new String[] {});
 
-        while (true) {
-            final String[] storedEvents = store.getRequests();
-            if (storedEvents == null || storedEvents.length == 0) {
-                // currently no data to send, we are done for now
-                break;
-            }
-            //remove stored data
-            store.removeRequest(storedEvents[0]);
-            count++;
-        }
-
-        L.d("[ModuleRequestQueue] flushRequestQueues removed [" + count + "] requests");
+        L.d("[ModuleRequestQueue] flushRequestQueues removed [" + storedRequests.length + "] requests");
     }
 
     /**
@@ -204,6 +220,9 @@ public class ModuleRequestQueue extends ModuleBase implements BaseInfoProvider {
 
         //combine all available events into a request
         sendEventsIfNeeded(true);
+
+        //save the user profile changes if any
+        _cly.moduleUserProfile.saveInternal();
 
         //trigger the processing of the request queue
         requestQueueProvider.tick();
@@ -237,6 +256,11 @@ public class ModuleRequestQueue extends ModuleBase implements BaseInfoProvider {
      * Send request data after removing the predefined keys
      */
     synchronized public void addDirectRequestInternal(@NonNull Map<String, String> requestMap) {
+        long pccTsStartAddDirectRequest = 0L;
+        if (pcc != null) {
+            pccTsStartAddDirectRequest = UtilsTime.getNanoTime();
+        }
+
         L.i("[ModuleRequestQueue] Calling addDirectRequestInternal");
         if (!_cly.isInitialized()) {
             L.e("Countly.sharedInstance().init must be called before adding direct request, returning");
@@ -286,11 +310,29 @@ public class ModuleRequestQueue extends ModuleBase implements BaseInfoProvider {
             L.w("[ModuleRequestQueue] addDirectRequest, [" + delta + "] restricted keys are removed");
         }
         requestQueueProvider.sendDirectRequest(filteredRequestMap);
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("ModuleRequestQueue_addDirectRequestInternal", UtilsTime.getNanoTime() - pccTsStartAddDirectRequest);
+        }
+    }
+
+    private void recordMetricsInternal(@NonNull Map<String, String> metricsOverride) {
+        if (!consentProvider.getConsent(Countly.CountlyFeatureNames.metrics)) {
+            L.d("[ModuleRequestQueue] recordMetricsInternal, no consent given for metrics");
+            return;
+        }
+
+        String preparedMetrics = deviceInfo.getMetrics(_cly.context_, metricsOverride, L);
+        requestQueueProvider.sendMetricsRequest(preparedMetrics);
     }
 
     void esWriteCachesToPersistenceInternal(@Nullable ExplicitStorageCallback callback) {
         L.i("[ModuleRequestQueue] Calling esWriteCachesToPersistenceInternal");
         storageProvider.esWriteCacheToStorage(callback);
+    }
+
+    boolean doesBelongToCurrentAppKeyOrDeviceId(@NonNull String request) {
+        return request.contains(APP_KEY_KEY + "=" + baseInfoProvider.getAppKey()) && request.contains(DEVICE_ID_KEY + "=" + deviceIdProvider.getDeviceId());
     }
 
     @Override
@@ -414,6 +456,39 @@ public class ModuleRequestQueue extends ModuleBase implements BaseInfoProvider {
             synchronized (_cly) {
                 L.i("[Countly] Calling esWriteCachesToStorage");
                 esWriteCachesToPersistenceInternal(callback);
+            }
+        }
+
+        /**
+         * Record device metrics manually as a standalone call
+         *
+         * @param metricsOverride map of key value pairs to override the default metrics
+         */
+        public void recordMetrics(@Nullable Map<String, String> metricsOverride) {
+            synchronized (_cly) {
+                L.i("[RequestQueue] recordMetrics, Calling recordMetrics");
+                Map<String, String> tempMetricsOverride = metricsOverride;
+                if (tempMetricsOverride == null) {
+                    tempMetricsOverride = new ConcurrentHashMap<>();
+                }
+
+                recordMetricsInternal(tempMetricsOverride);
+            }
+        }
+
+        /**
+         * To add new header key/value pairs or override existing ones.
+         * A null or empty map is ignored. Null or empty keys, as well as null values,
+         * are ignored.
+         * Subsequent requests (including those created after overriding) will contain
+         * the updated header set.
+         *
+         * @param customHeaderValues header key/value pairs to add or override
+         */
+        public void addCustomNetworkRequestHeaders(@Nullable Map<String, String> customHeaderValues) {
+            synchronized (_cly) {
+                L.i("[RequestQueue] addCustomNetworkRequestHeaders, Calling addCustomNetworkRequestHeaders");
+                _cly.addCustomNetworkRequestHeaders(customHeaderValues);
             }
         }
     }

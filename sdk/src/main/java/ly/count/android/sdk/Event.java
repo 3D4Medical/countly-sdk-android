@@ -22,10 +22,12 @@ THE SOFTWARE.
 package ly.count.android.sdk;
 
 import androidx.annotation.NonNull;
-import java.util.HashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -51,9 +53,6 @@ class Event {
 
     public String key;
     public Map<String, Object> segmentation;
-    public Map<String, Integer> segmentationInt;
-    public Map<String, Double> segmentationDouble;
-    public Map<String, Boolean> segmentationBoolean;
     public int count;
     public double sum;
     public double dur;
@@ -109,31 +108,18 @@ class Event {
 
             JSONObject jobj = new JSONObject();
             if (segmentation != null) {
-                jobj = Utils.serialize(segmentation);
-            }
-
-            if (segmentationInt != null) {
-                for (Map.Entry<String, Integer> pair : segmentationInt.entrySet()) {
-                    jobj.put(pair.getKey(), pair.getValue());
+                for (Map.Entry<String, Object> pair : segmentation.entrySet()) {
+                    if (pair.getValue().getClass().isArray()) {
+                        jobj.put(pair.getKey(), new JSONArray(pair.getValue()));
+                    } else if (pair.getValue() instanceof List) {
+                        jobj.put(pair.getKey(), new JSONArray((List<?>) pair.getValue()));
+                    } else {
+                        jobj.put(pair.getKey(), pair.getValue());
+                    }
                 }
             }
 
-            if (segmentationDouble != null) {
-                for (Map.Entry<String, Double> pair : segmentationDouble.entrySet()) {
-                    jobj.put(pair.getKey(), pair.getValue());
-                }
-            }
-
-            if (segmentationBoolean != null) {
-                for (Map.Entry<String, Boolean> pair : segmentationBoolean.entrySet()) {
-                    jobj.put(pair.getKey(), pair.getValue());
-                }
-            }
-
-            if ((segmentation != null && !segmentation.isEmpty()) ||
-                (segmentationInt != null && !segmentationInt.isEmpty()) ||
-                (segmentationDouble != null && !segmentationDouble.isEmpty()) ||
-                (segmentationBoolean != null && !segmentationBoolean.isEmpty())) {
+            if (segmentation != null && !segmentation.isEmpty()) {
                 //we only write to the segmentation key if it contains at least one entry
                 //we don't want to write an empty object
                 json.put(SEGMENTATION_KEY, jobj);
@@ -195,54 +181,31 @@ class Event {
                 JSONObject segm = json.getJSONObject(SEGMENTATION_KEY);
 
                 //we only create these objects if we would write to them
-                HashMap<String, Object> segmentation = null;
-                HashMap<String, Integer> segmentationInt = null;
-                HashMap<String, Double> segmentationDouble = null;
-                HashMap<String, Boolean> segmentationBoolean = null;
+                Map<String, Object> segmentation = null;
 
-                final Iterator nameItr = segm.keys();
+                final Iterator<String> nameItr = segm.keys();
                 while (nameItr.hasNext()) {
-                    final String key = (String) nameItr.next();
+                    final String key = nameItr.next();
                     if (!segm.isNull(key)) {
                         Object obj = segm.opt(key);
 
-                        if (obj instanceof Double) {
+                        if (UtilsInternalLimits.isSupportedDataType(obj)) {
                             //in case it's a double
-                            if (segmentationDouble == null) {
-                                segmentationDouble = new HashMap<>();
-                            }
-                            segmentationDouble.put(key, segm.getDouble(key));
-                        } else if (obj instanceof Integer) {
-                            //in case it's a integer
-                            if (segmentationInt == null) {
-                                segmentationInt = new HashMap<>();
-                            }
-                            segmentationInt.put(key, segm.getInt(key));
-                        } else if (obj instanceof Boolean) {
-                            //in case it's a boolean
-                            if (segmentationBoolean == null) {
-                                segmentationBoolean = new HashMap<>();
-                            }
-                            segmentationBoolean.put(key, segm.getBoolean(key));
-                        } else {
                             if (segmentation == null) {
-                                segmentation = new HashMap<>();
+                                segmentation = new ConcurrentHashMap<>();
                             }
-                            segmentation.put(key, Utils.optActualType(segm, key));
+                            segmentation.put(key, segm.get(key));
                         }
                     }
                 }
                 event.segmentation = segmentation;
-                event.segmentationDouble = segmentationDouble;
-                event.segmentationInt = segmentationInt;
-                event.segmentationBoolean = segmentationBoolean;
             }
         } catch (JSONException e) {
             Countly.sharedInstance().L.w("Got exception converting JSON to an Event", e);
             event = null;
         }
 
-        if (event != null && event.key != null && event.key.length() > 0) {
+        if (event != null && event.key != null && !event.key.isEmpty()) {
             //in case the event has a key, it counts as a valid event
             return event;
         } else {
@@ -259,7 +222,7 @@ class Event {
 
         final Event e = (Event) o;
 
-        return (Objects.equals(key, e.key)) &&
+        return Objects.equals(key, e.key) &&
             timestamp == e.timestamp &&
             hour == e.hour &&
             dow == e.dow &&
@@ -267,7 +230,7 @@ class Event {
             Objects.equals(pvid, e.pvid) &&
             Objects.equals(cvid, e.cvid) &&
             Objects.equals(peid, e.peid) &&
-            (Objects.equals(segmentation, e.segmentation));
+            Objects.equals(segmentation, e.segmentation);
     }
 
     @Override

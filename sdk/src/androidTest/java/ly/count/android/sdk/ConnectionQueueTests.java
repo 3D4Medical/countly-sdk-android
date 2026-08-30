@@ -23,35 +23,22 @@ package ly.count.android.sdk;
 
 import android.net.Uri;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
-import java.io.UnsupportedEncodingException;
-import java.net.URLDecoder;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import org.json.JSONException;
-import org.json.JSONObject;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.mockito.ArgumentCaptor;
 
-import static androidx.test.InstrumentationRegistry.getContext;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
-import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
-import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyZeroInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @RunWith(AndroidJUnit4.class)
@@ -68,17 +55,29 @@ public class ConnectionQueueTests {
         Countly.sharedInstance().halt();
         Countly.sharedInstance().setLoggingEnabled(true);
         freshConnQ = new ConnectionQueue();
-        Countly.sharedInstance().init(new CountlyConfig(getContext(), appKey, "http://countly.coupons.com"));
+        Countly.sharedInstance().init(new CountlyConfig(TestUtils.getContext(), appKey, "http://countly.coupons.com"));
         connQ = Countly.sharedInstance().connectionQueue_;
 
         //connQ = new ConnectionQueue();
         //connQ.setAppKey("abcDeFgHiJkLmNoPQRstuVWxyz");
         //connQ.setServerURL("http://countly.coupons.com");
-        //connQ.setContext(getContext());
+        //connQ.setContext(TestUtils.getContext());
         CountlyStore cs = mock(CountlyStore.class);
         when(cs.getCachedAdvertisingId()).thenReturn("");
         connQ.storageProvider = cs;
-        connQ.setDeviceId(mock(DeviceIdProvider.class));
+        connQ.setDeviceId(new DeviceIdProvider() {
+            @Override public String getDeviceId() {
+                return TestUtils.commonDeviceId;
+            }
+
+            @Override public DeviceId getDeviceIdInstance() {
+                return null;
+            }
+
+            @Override public boolean isTemporaryIdEnabled() {
+                return false;
+            }
+        });
         connQ.setExecutor(mock(ExecutorService.class));
     }
 
@@ -97,8 +96,8 @@ public class ConnectionQueueTests {
 
     @Test
     public void testContext() {
-        freshConnQ.setContext(getContext());
-        assertSame(getContext(), freshConnQ.getContext());
+        freshConnQ.setContext(TestUtils.getContext());
+        assertSame(TestUtils.getContext(), freshConnQ.getContext());
     }
 
     @Test
@@ -109,7 +108,7 @@ public class ConnectionQueueTests {
 
     @Test
     public void testCountlyStore() {
-        final CountlyStore store = new CountlyStore(getContext(), mock(ModuleLog.class));
+        final CountlyStore store = new CountlyStore(TestUtils.getContext(), mock(ModuleLog.class));
         freshConnQ.storageProvider = store;
         assertSame(store, freshConnQ.storageProvider);
     }
@@ -225,7 +224,7 @@ public class ConnectionQueueTests {
         assertEquals("1", queryParams.get("begin_session"));
         // validate metrics
         final JSONObject actualMetrics = new JSONObject(queryParams.get("metrics"));
-        final String metricsJsonStr = URLDecoder.decode(DeviceInfo.getMetrics(getContext(), null), "UTF-8");
+        final String metricsJsonStr = URLDecoder.decode(DeviceInfo.getMetrics(TestUtils.getContext(), null), "UTF-8");
         final JSONObject expectedMetrics = new JSONObject(metricsJsonStr);
         assertEquals(expectedMetrics.length(), actualMetrics.length());
         final Iterator actualMetricsKeyIterator = actualMetrics.keys();
@@ -250,13 +249,13 @@ public class ConnectionQueueTests {
     @Test
     public void testUpdateSession_zeroDuration() {
         connQ.updateSession(0);
-        verifyZeroInteractions(connQ.getExecutor(), connQ.storageProvider);
+        verifyNoInteractions(connQ.getExecutor(), connQ.storageProvider);
     }
 
     @Test
     public void testUpdateSession_negativeDuration() {
         connQ.updateSession(-1);
-        verifyZeroInteractions(connQ.getExecutor(), connQ.storageProvider);
+        verifyNoInteractions(connQ.getExecutor(), connQ.storageProvider);
     }
 
     //@Test
@@ -478,7 +477,6 @@ public class ConnectionQueueTests {
                 Countly.sharedInstance().COUNTLY_SDK_NAME = "someBigNew123-+name";
                 Countly.sharedInstance().COUNTLY_SDK_VERSION_STRING = "123sdf.v-213";
             }
-
             UtilsTime.Instant instant = UtilsTime.getCurrentInstant();
             String commonR = connQ.prepareCommonRequestData();
             Assert.assertTrue(commonR.contains("app_key="));
@@ -488,6 +486,7 @@ public class ConnectionQueueTests {
             Assert.assertTrue(commonR.contains("&tz="));
             Assert.assertTrue(commonR.contains("&sdk_version="));
             Assert.assertTrue(commonR.contains("&sdk_name="));
+            Assert.assertTrue(commonR.contains("&device_id="));
 
             String[] parts = commonR.split("&");
 
@@ -495,30 +494,33 @@ public class ConnectionQueueTests {
                 String[] pair = part.split("=");
                 switch (pair[0]) {
                     case "app_key":
-                        Assert.assertTrue(pair[1].equals(appKey));
+                        assertEquals(appKey, pair[1]);
                         break;
                     case "tz":
-                        Assert.assertTrue(pair[1].equals("" + regularDeviceInfo.mp.getTimezoneOffset()));
+                        assertEquals(pair[1], "" + regularDeviceInfo.mp.getTimezoneOffset());
                         break;
                     case "sdk_version":
                         if (a == 0) {
-                            Assert.assertTrue(pair[1].equals("23.6.0"));
-                        } else if (a == 1) {
-                            Assert.assertTrue(pair[1].equals("123sdf.v-213"));
+                            assertEquals(TestUtils.SDK_VERSION, pair[1]);
+                        } else {
+                            assertEquals("123sdf.v-213", pair[1]);
                         }
                         break;
                     case "sdk_name":
                         if (a == 0) {
-                            Assert.assertTrue(pair[1].equals("java-native-android"));
-                        } else if (a == 1) {
-                            Assert.assertTrue(pair[1].equals("someBigNew123-+name"));
+                            assertEquals(TestUtils.SDK_NAME, pair[1]);
+                        } else {
+                            assertEquals("someBigNew123-+name", pair[1]);
                         }
                         break;
                     case "hour":
-                        Assert.assertTrue(pair[1].equals("" + instant.hour));
+                        assertEquals(pair[1], "" + instant.hour);
                         break;
                     case "dow":
-                        Assert.assertTrue(pair[1].equals("" + instant.dow));
+                        assertEquals(pair[1], "" + instant.dow);
+                        break;
+                    case "device_id":
+                        assertEquals(pair[1], TestUtils.commonDeviceId);
                         break;
                 }
             }

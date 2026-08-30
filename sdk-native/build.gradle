@@ -6,16 +6,17 @@ buildscript {
     mavenCentral()
   }
   dependencies {
-    classpath 'com.vanniktech:gradle-maven-publish-plugin:0.21.0' //for publishing
+    classpath 'com.vanniktech:gradle-maven-publish-plugin:0.28.0' //for publishing
   }
 }
 
 android {
-  compileSdkVersion 33
+  namespace 'ly.count.android.sdknative'
+  compileSdkVersion 35
 
   defaultConfig {
-    minSdkVersion 17
-    targetSdkVersion 33
+    minSdk 21
+    targetSdkVersion 35
 
     testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
   }

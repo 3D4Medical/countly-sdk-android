@@ -1,9 +1,7 @@
 package ly.count.android.sdk;
 
-import android.annotation.SuppressLint;
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.provider.Settings;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import java.util.UUID;
@@ -20,7 +18,7 @@ public class ModuleDeviceId extends ModuleBase implements OpenUDIDProvider, Devi
         super(cly, config);
         L.v("[ModuleDeviceId] Initialising");
 
-        boolean customIDWasProvided = (config.deviceID != null);
+        boolean customIDWasProvided = config.deviceID != null;
 
         if (config.temporaryDeviceIdEnabled && !customIDWasProvided) {
             //if we want to use temporary ID mode and no developer custom ID is provided
@@ -82,6 +80,9 @@ public class ModuleDeviceId extends ModuleBase implements OpenUDIDProvider, Devi
         //start by changing stored ID
         deviceIdInstance.changeToCustomId(deviceId);
 
+        // trigger fetching if the temp id given on init
+        _cly.moduleConfiguration.fetchConfigFromServer(_cly.config_);
+
         //update stored request for ID change to use this new ID
         replaceTempIDWithRealIDinRQ(deviceId);
 
@@ -89,6 +90,9 @@ public class ModuleDeviceId extends ModuleBase implements OpenUDIDProvider, Devi
         _cly.moduleRemoteConfig.RCAutomaticDownloadTrigger(false);
 
         _cly.requestQueue().attemptToSendStoredRequests();
+
+        // trigger sending if the temp id given on init
+        _cly.moduleHealthCheck.sendHealthCheck();
     }
 
     /**
@@ -125,10 +129,16 @@ public class ModuleDeviceId extends ModuleBase implements OpenUDIDProvider, Devi
         //force flush events so that they are associated correctly
         _cly.moduleRequestQueue.sendEventsIfNeeded(true);
 
-        //update remote config_ values after id change if automatic update is enabled
-        _cly.moduleRemoteConfig.clearAndDownloadAfterIdChange(true);
+        //send user profile data because we are flushing the event queue
+        _cly.moduleUserProfile.saveInternal();
 
-        _cly.moduleSessions.endSessionInternal(getDeviceId());
+        //update remote config_ values after id change if automatic update is enabled
+        _cly.moduleRemoteConfig.clearAndDownloadAfterIdChange();
+
+        if (!_cly.moduleSessions.manualSessionControlEnabled) {
+            //if manual session control is not enabled, end the current session
+            _cly.moduleSessions.endSessionInternal(); // this will check consent
+        }
 
         //remove all consent
         _cly.moduleConsent.removeConsentAllInternal(ModuleConsent.ConsentChangeSource.DeviceIDChangedNotMerged);
@@ -143,6 +153,7 @@ public class ModuleDeviceId extends ModuleBase implements OpenUDIDProvider, Devi
 
         //clear automated star rating session values because now we have a new user
         _cly.moduleRatings.clearAutomaticStarRatingSessionCountInternal();
+        _cly.notifyDeviceIdChange(true);
     }
 
     /**
@@ -152,17 +163,16 @@ public class ModuleDeviceId extends ModuleBase implements OpenUDIDProvider, Devi
      * @param deviceId new device id
      */
     void changeDeviceIdWithMergeInternal(@NonNull String deviceId) {
-        if ("".equals(deviceId)) {
+        if (deviceId.isEmpty()) {
             L.e("changeDeviceIdWithMergeInternal, provided device ID can't be empty string");
             return;
         }
 
-        //todo finish implementing remaining changes and uncomment this
-        //if(deviceIdInstance.getCurrentId().equals(deviceId)) {
-        //    //if we are attempting to change the device ID to the same ID, do nothing
-        //    L.w("[ModuleDeviceId] changeDeviceIdWithMergeInternal, We are attempting to change the device ID to the same ID, request will be ignored");
-        //    return;
-        //}
+        if (deviceIdInstance.getCurrentId().equals(deviceId)) {
+            //if we are attempting to change the device ID to the same ID, do nothing
+            L.w("[ModuleDeviceId] changeDeviceIdWithMergeInternal, We are attempting to change the device ID to the same ID, request will be ignored");
+            return;
+        }
 
         if (isTemporaryIdEnabled() || requestQueueProvider.queueContainsTemporaryIdItems()) {
             //if we are in temporary ID mode or
@@ -186,9 +196,35 @@ public class ModuleDeviceId extends ModuleBase implements OpenUDIDProvider, Devi
             // in both cases we act the same as the temporary ID requests will be updated with the final ID later
 
             //update remote config_ values after id change if automatic update is enabled
-            _cly.moduleRemoteConfig.clearAndDownloadAfterIdChange(false);
+            _cly.moduleRemoteConfig.clearAndDownloadAfterIdChange();
+            requestQueueProvider.changeDeviceId(deviceId, deviceIdInstance.getCurrentId());
+            deviceIdInstance.changeToCustomId(deviceId);
+            _cly.notifyDeviceIdChange(false);
+        }
+    }
 
-            requestQueueProvider.changeDeviceId(deviceId, _cly.moduleSessions.roundedSecondsSinceLastSessionDurationUpdate());
+    private void setIDInternal(String newDeviceID) {
+        if (Utils.isNullOrEmpty(newDeviceID)) {
+            L.w("[ModuleDeviceId] setID, Empty id passed to setID method");
+            return;
+        }
+
+        if (deviceIdInstance.getCurrentId() != null && deviceIdInstance.getCurrentId().equals(newDeviceID)) {
+            L.w("[ModuleDeviceId] setID, Same id passed to setID method, ignoring");
+            return;
+        }
+
+        DeviceIdType currentType = deviceIdInstance.getType();
+
+        if (currentType.equals(DeviceIdType.DEVELOPER_SUPPLIED)) {
+            // an ID was provided by the host app previously
+            // we can assume that a device ID change with merge was executed previously
+            // now we change it without merging
+            changeDeviceIdWithoutMergeInternal(newDeviceID);
+        } else {
+            // SDK generated ID
+            // we change device ID with merge so that data is combined
+            changeDeviceIdWithMergeInternal(newDeviceID);
         }
     }
 
@@ -214,37 +250,26 @@ public class ModuleDeviceId extends ModuleBase implements OpenUDIDProvider, Devi
 
     }
 
-    public final static String PREF_KEY = "openudid";
+    public final static String PREF_KEY = "openudid"; // key of old impl, keeping because needs migration
     public final static String PREFS_NAME = "openudid_prefs";
 
-    @SuppressLint("HardwareIds")
-    @Override @NonNull public String getOpenUDID() {
+    @Override @NonNull public String getUUID() {
         String retrievedID;
 
         SharedPreferences mPreferences = _cly.context_.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        //Try to get the openudid from local preferences
+        //Try to get the stored UUID from local preferences
         retrievedID = mPreferences.getString(PREF_KEY, null);
         if (retrievedID == null) //Not found if temp storage
         {
-            Countly.sharedInstance().L.d("[OpenUDID] Generating openUDID");
-            if (BuildConfig.FOR_CHINA) {
-                retrievedID = UUID.randomUUID().toString();
-            } else {
-                //Try to get the ANDROID_ID
-                retrievedID = Settings.Secure.getString(_cly.context_.getContentResolver(), Settings.Secure.ANDROID_ID);
-                if (retrievedID == null || retrievedID.equals("9774d56d682e549c") || retrievedID.length() < 15) {
-                    //if ANDROID_ID is null, or it's equals to the GalaxyTab generic ANDROID_ID or is too short bad, generates a new one
-                    //the new one would be random
-                    retrievedID = UUID.randomUUID().toString();
-                }
-            }
+            Countly.sharedInstance().L.d("[ModuleDeviceId] getUUID, Generating UUID");
+            retrievedID = UUID.randomUUID().toString();
 
             final SharedPreferences.Editor e = mPreferences.edit();
             e.putString(PREF_KEY, retrievedID);
             e.apply();
         }
 
-        Countly.sharedInstance().L.d("[OpenUDID] ID: " + retrievedID);
+        Countly.sharedInstance().L.d("[ModuleDeviceId] getUUID, retrievedID:[" + retrievedID + "]");
 
         return retrievedID;
     }
@@ -310,6 +335,20 @@ public class ModuleDeviceId extends ModuleBase implements OpenUDIDProvider, Devi
                 L.d("[DeviceId] Calling 'getDeviceID'");
 
                 return getDeviceId();
+            }
+        }
+
+        /**
+         * Sets device ID according to the device ID Type.
+         * If previous ID was Developer Supplied sets it without merge, otherwise with merge.
+         *
+         * @param newDeviceID device id to set
+         */
+        public void setID(String newDeviceID) {
+            synchronized (_cly) {
+                L.d("[DeviceId] Calling 'setID'");
+
+                setIDInternal(newDeviceID);
             }
         }
 

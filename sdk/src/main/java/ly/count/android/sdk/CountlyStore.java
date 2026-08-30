@@ -29,10 +29,9 @@ import androidx.annotation.Nullable;
 import java.io.UnsupportedEncodingException;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import org.json.JSONArray;
@@ -66,9 +65,11 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
     private static final String PREFERENCE_KEY_ID_TYPE = "ly.count.android.api.DeviceId.type";
     private static final String PREFERENCE_SERVER_CONFIG = "SERVER_CONFIG";
 
+    private static final String PREFERENCE_HEALTH_CHECK_STATE = "HEALTH_CHECK";
+
     private static final String CACHED_PUSH_ACTION_ID = "PUSH_ACTION_ID";
     private static final String CACHED_PUSH_ACTION_INDEX = "PUSH_ACTION_INDEX";
-    private static final String CACHED_PUSH_MESSAGING_MODE = "PUSH_MESSAGING_MODE";
+
     private static final String CACHED_PUSH_MESSAGING_PROVIDER = "PUSH_MESSAGING_PROVIDER";
     private static final int MAX_EVENTS = 1000;//the maximum amount of events that can be held in the event queue
 
@@ -82,12 +83,21 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
     ConfigurationProvider configurationProvider;
 
     int maxRequestQueueSize = 1000;
+    int dropAgeHours = 0;
+    private final static int requestRemovalLoopLimit = 100;
+
+    // If true, when cleaning request queue overflow remove all overflowing requests at once (plus one slot)
+    // instead of gradually removing up to 'requestRemovalLoopLimit'
+    boolean disableGradualRequestCleaner = false;
 
     //explicit storage fields
-    boolean explicitStorageModeEnabled = false;
+    boolean explicitStorageModeEnabled;
     boolean esDirtyFlag = false;
     String esRequestQueueCache = null;//'null' is a special value that indicates that it hasn't read what is in persistent storage
     String esEventQueueCache = null;//'null' is a special value that indicates that it hasn't read what is in persistent storage
+    String esHealthCheckCache = null;//'null' is a special value that indicates that it hasn't read what is in persistent storage
+
+    public PerformanceCounterCollector pcc;
 
     /**
      * Constructs a CountlyStore object.
@@ -112,6 +122,15 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
         this.maxRequestQueueSize = maxRequestQueueSize;
     }
 
+    /**
+     * For testing purposes. Sets the dropAgeHours
+     *
+     * @param dropAgeHours
+     */
+    public void setRequestAgeLimit(final int dropAgeHours) {
+        this.dropAgeHours = dropAgeHours;
+    }
+
     public void setConfigurationProvider(ConfigurationProvider configurationProvider) {
         this.configurationProvider = configurationProvider;
     }
@@ -121,21 +140,36 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
     }
 
     private @NonNull String storageReadRequestQueue() {
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
+
+        String ret;
         if (explicitStorageModeEnabled) {
             //L.v("[CountlyStore] Returning RQ from cache");
             if (esRequestQueueCache == null) {
                 L.v("[CountlyStore] Reading initial RQ from storage");
                 esRequestQueueCache = preferences_.getString(REQUEST_PREFERENCE, "");
             }
-
-            return esRequestQueueCache;
+            ret = esRequestQueueCache;
         } else {
             //L.v("[CountlyStore] Returning RQ from preferences");
-            return preferences_.getString(REQUEST_PREFERENCE, "");
+            ret = preferences_.getString(REQUEST_PREFERENCE, "");
         }
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_storageReadRequestQueue", UtilsTime.getNanoTime() - tsStart);
+        }
+        return ret;
     }
 
     private void storageWriteRequestQueue(@Nullable String requestQueue, boolean writeInSync) {
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
+
         if (explicitStorageModeEnabled) {
             //L.v("[CountlyStore] Writing RQ to cache");
             esRequestQueueCache = requestQueue;
@@ -150,9 +184,20 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
                 editor.apply();
             }
         }
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_storageWriteRequestQueue", UtilsTime.getNanoTime() - tsStart);
+        }
     }
 
     private @NonNull String storageReadEventQueue() {
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
+
+        String ret;
+
         if (explicitStorageModeEnabled) {
             //L.v("[CountlyStore] Returning EQ from cache");
             if (esEventQueueCache == null) {
@@ -160,14 +205,24 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
                 esEventQueueCache = preferences_.getString(EVENTS_PREFERENCE, "");
             }
 
-            return esEventQueueCache;
+            ret = esEventQueueCache;
         } else {
             //L.v("[CountlyStore] Returning EQ from preferences");
-            return preferences_.getString(EVENTS_PREFERENCE, "");
+            ret = preferences_.getString(EVENTS_PREFERENCE, "");
         }
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_storageReadEventQueue", UtilsTime.getNanoTime() - tsStart);
+        }
+        return ret;
     }
 
     private void storageWriteEventQueue(@Nullable String eventQueue, boolean writeInSync) {
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
+
         if (explicitStorageModeEnabled) {
             L.v("[CountlyStore] Writing EQ to cache");
             esEventQueueCache = eventQueue;
@@ -181,6 +236,10 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
             } else {
                 editor.apply();
             }
+        }
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_storageWriteEventQueue", UtilsTime.getNanoTime() - tsStart);
         }
     }
 
@@ -205,9 +264,19 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
                 if (esEventQueueCache != null) {
                     //check if the cached event queue matches the one in persistent memory
                     String currentEQValue = preferences_.getString(EVENTS_PREFERENCE, "");
-                    if (!esEventQueueCache.equals((currentEQValue))) {
+                    if (!esEventQueueCache.equals(currentEQValue)) {
                         writePerformed = true;
                         spe.putString(EVENTS_PREFERENCE, esEventQueueCache);
+                    }
+                }
+
+                //if it's not 'null' then it means that it is written to
+                if (esHealthCheckCache != null) {
+                    //check if the cached health check state matches the one in persistent memory
+                    String currentHCValue = preferences_.getString(PREFERENCE_HEALTH_CHECK_STATE, "");
+                    if (!esHealthCheckCache.equals(currentHCValue)) {
+                        writePerformed = true;
+                        spe.putString(PREFERENCE_HEALTH_CHECK_STATE, esHealthCheckCache);
                     }
                 }
 
@@ -244,22 +313,50 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
      * Returns an unsorted array of the current stored connections.
      */
     public synchronized String[] getRequests() {
+        //TODO this executes too long
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
+
         final String joinedConnStr = storageReadRequestQueue();
-        return joinedConnStr.length() == 0 ? new String[0] : joinedConnStr.split(DELIMITER);
+        //L.v("[CountlyStore] getRequests, size:" + joinedConnStr.length());
+
+        String[] ret = joinedConnStr.length() == 0 ? new String[0] : joinedConnStr.split(DELIMITER);
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_getRequests", UtilsTime.getNanoTime() - tsStart);
+        }
+        return ret;
     }
 
     /**
      * Returns an unsorted array of the current stored event JSON strings.
      */
     public synchronized String[] getEvents() {
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
+
         final String joinedEventsStr = storageReadEventQueue();
-        return joinedEventsStr.length() == 0 ? new String[0] : joinedEventsStr.split(DELIMITER);
+        String[] ret = joinedEventsStr.length() == 0 ? new String[0] : joinedEventsStr.split(DELIMITER);
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_getEvents", UtilsTime.getNanoTime() - tsStart);
+        }
+        return ret;
     }
 
     /**
      * Returns a list of the current stored events, sorted by timestamp from oldest to newest.
      */
     public synchronized List<Event> getEventList() {
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
+
         final String[] array = getEvents();
         final List<Event> events = new ArrayList<>(array.length);
         for (String s : array) {
@@ -280,6 +377,10 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
                 return (int) (e1.timestamp - e2.timestamp);
             }
         });
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_getEventList", UtilsTime.getNanoTime() - tsStart);
+        }
         return events;
     }
 
@@ -289,7 +390,17 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
      * @return the number of events in the local event queue
      */
     public synchronized int getEventQueueSize() {
-        return getEvents().length;
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
+
+        int ret = getEvents().length;
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_getEventQueueSize", UtilsTime.getNanoTime() - tsStart);
+        }
+        return ret;
     }
 
     /**
@@ -299,25 +410,32 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
      * @return URL-encoded JSON string of event data from the local event queue
      */
     public synchronized String getEventsForRequestAndEmptyEventQueue() {
-        String result;
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
 
-        final List<Event> events = getEventList();
+        final List<Event> events = getEventList();//todo could rework to use the string array
 
-        final JSONArray eventArray = new JSONArray();
+        final JSONArray eventArray = new JSONArray();//todo: possibly transform to json array by hand
         for (Event e : events) {
             eventArray.put(e.toJSON());
         }
 
-        result = eventArray.toString();
+        String result = eventArray.toString();
 
-        removeEvents(events);
+        removeEvents(events);//todo instead of removing, should just set to empty
 
         try {
             result = java.net.URLEncoder.encode(result, "UTF-8");
         } catch (UnsupportedEncodingException e) {
             // should never happen because Android guarantees UTF-8 support
+            L.w("[CountlyStore] getEventsForRequestAndEmptyEventQueue, why is this even happening?");
         }
 
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_getEventsForRequestAndEmptyEventQueue", UtilsTime.getNanoTime() - tsStart);
+        }
         return result;
     }
 
@@ -332,62 +450,211 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
      */
     @SuppressLint("ApplySharedPref")
     public synchronized void addRequest(@NonNull final String requestStr, final boolean writeInSync) {
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
+
         if (configurationProvider != null && !configurationProvider.getTrackingEnabled()) {
             L.w("[CountlyStore] addRequest, Tracking config is disabled, request will not be added to the request queue.");
             return;
         }
 
-        if (requestStr != null && requestStr.length() > 0) {
-            final List<String> connections = new ArrayList<>(Arrays.asList(getRequests()));
-
-            L.v("[CountlyStore] addRequest, s:[" + writeInSync + "] new q size:[" + (connections.size() + 1) + "] r:[" + requestStr + "]");
-            if (connections.size() < maxRequestQueueSize) {
-                //request under max requests, add as normal
-                connections.add(requestStr);
-                storageWriteRequestQueue(Utils.joinCountlyStore(connections, DELIMITER), writeInSync);
-            } else {
-                //reached the limit, start deleting oldest requests
-                L.w("[CountlyStore] Store reached it's limit, deleting oldest request");
-
-                deleteOldestRequest();
-                addRequest(requestStr, writeInSync);
-            }
-        } else {
+        if (requestStr.isEmpty()) {
             L.w("[CountlyStore] addRequest, providing null or empty request string");
+            return;
         }
-    }
 
-    synchronized void deleteOldestRequest() {
-        final List<String> connections = new ArrayList<>(Arrays.asList(getRequests()));
-        connections.remove(0);
-        storageWriteRequestQueue(Utils.joinCountlyStore(connections, DELIMITER), false);
+        List<String> requests = new ArrayList<>(Arrays.asList(getRequests()));
+
+        L.v("[CountlyStore] addRequest, s:[" + writeInSync + "] new q size:[" + (requests.size() + 1) + "] r:[" + requestStr + "]");
+        if (requests.size() >= maxRequestQueueSize) {
+            checkAndRemoveTooOldRequests(requests); // remove too old requests
+            if (requests.size() >= maxRequestQueueSize) { // remove oldest if nothing is too old
+                deleteOldestRequests(requests);
+            }
+        }
+
+        requests.add(requestStr);
+        storageWriteRequestQueue(Utils.joinCountlyStore(requests, DELIMITER), writeInSync);
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_addRequest", UtilsTime.getNanoTime() - tsStart);
+        }
     }
 
     /**
-     * Removes a connection from the local store.
-     *
-     * @param requestStr the connection to be removed, ignored if null or empty,
-     * or if a matching connection cannot be found
+     * Removes the oldest requests:
+     * 1. Gets the current requests from storage
+     * 2. Copies it to a List
+     * 3. Removes the first X entry
+     * 4. Saves the list to the storage
      */
-    public synchronized void removeRequest(final String requestStr) {
-        if (requestStr != null && requestStr.length() > 0) {
-            final List<String> connections = new ArrayList<>(Arrays.asList(getRequests()));
-            if (connections.remove(requestStr)) {
-                storageWriteRequestQueue(Utils.joinCountlyStore(connections, DELIMITER), false);
+    synchronized void deleteOldestRequests(List<String> requests) {
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
+
+        if (requests.size() < maxRequestQueueSize) {
+            L.i("[CountlyStore] deleteOldestRequests, Request queue is already under the limit, no need to remove anything");
+            return;
+        }
+
+        int overflow = requests.size() - maxRequestQueueSize;
+        int requestsToRemove;
+        if (disableGradualRequestCleaner) {
+            requestsToRemove = overflow + 1;
+            L.i("[CountlyStore] deleteOldestRequests, Gradual cleaner disabled. Removing all overflow: " + requestsToRemove + " request");
+        } else {
+            requestsToRemove = Math.min(requestRemovalLoopLimit, overflow) + 1; // +1 because it should open a new place for newcomer
+            L.i("[CountlyStore] deleteOldestRequests, Will remove the oldest " + requestsToRemove + " request");
+        }
+        requests.subList(0, requestsToRemove).clear(); // sublist reflects all changes to the main list
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_deleteOldestRequest", UtilsTime.getNanoTime() - tsStart);
+        }
+    }
+
+    void setDisableGradualRequestCleaner(boolean disable) {
+        disableGradualRequestCleaner = disable;
+    }
+
+    synchronized void deleteOldestRequest_reworked() {
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
+
+        //todo rework to not need an array and joining by removing the first substring until the delimiter
+        String[] requests = getRequests();
+
+        L.i("[CountlyStore] deleteOldestRequest, Will remove the oldest request");
+
+        storageWriteRequestQueue(Utils.joinCountlyStoreArray_reworked(requests, DELIMITER, 1), false);
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_deleteOldestRequest", UtilsTime.getNanoTime() - tsStart);
+        }
+    }
+
+    /**
+     * Removes too old requests from the queue:
+     * 1. Checks if there is a request age limit set
+     * - If not returns 0
+     * - If there is:
+     * 1. Gets the current requests from storage
+     * 2. Copies it to a List
+     * 3. Iterates over it and removes the old ones
+     * 4. Saves the list to the storage
+     * 5. Returns the number of removed requests
+     */
+    synchronized void checkAndRemoveTooOldRequests(List<String> requestList) {
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
+        if (dropAgeHours <= 0) {
+            if (pcc != null) {
+                pcc.TrackCounterTimeNs("CountlyStore_checkAndRemoveTooOldRequests", UtilsTime.getNanoTime() - tsStart);
+            }
+
+            return;
+        }
+
+        int removedRequests = 0;
+
+        L.i("[CountlyStore] checkAndRemoveTooOldRequests, will remove outdated requests from the queue");
+        Iterator<String> iterator = requestList.iterator();
+        while (iterator.hasNext()) {
+            String request = iterator.next();
+
+            // check if the request is too old, and remove it from the list
+            if (Utils.isRequestTooOld(request, dropAgeHours, "[CountlyStore]", L)) {
+                L.v("[CountlyStore] checkAndRemoveTooOldRequests, removing:" + request);
+                iterator.remove();
+                removedRequests++;
             }
         }
-    }
 
-    public synchronized void replaceRequests(final String[] newConns) {
-        if (newConns != null) {
-            final List<String> connections = new ArrayList<>(Arrays.asList(newConns));
-            replaceRequestList(connections);
+        // save the new request queue
+        if (removedRequests > 0) {
+            L.i("[CountlyStore] checkAndRemoveTooOldRequests, removed " + removedRequests + " outdated requests");
+        }
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_checkAndRemoveTooOldRequests", UtilsTime.getNanoTime() - tsStart);
         }
     }
 
-    public synchronized void replaceRequestList(final List<String> newConns) {
-        if (newConns != null) {
-            storageWriteRequestQueue(Utils.joinCountlyStore(newConns, DELIMITER), false);
+    /**
+     * Removes a request from the local store.
+     *
+     * @param requestStr the request to be removed, ignored if null or empty,
+     * or if a matching request cannot be found
+     */
+    public synchronized void removeRequest(final String requestStr) {
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
+
+        if (requestStr != null && requestStr.length() > 0) {
+            final List<String> requests = new ArrayList<>(Arrays.asList(getRequests()));
+            if (requests.remove(requestStr)) {
+                storageWriteRequestQueue(Utils.joinCountlyStore(requests, DELIMITER), false);
+            }
+        }
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_removeRequest", UtilsTime.getNanoTime() - tsStart);
+        }
+    }
+
+    public synchronized void replaceRequests(@NonNull final String[] newRequests) {
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
+
+        if (newRequests != null) {
+            final List<String> requests = new ArrayList<>(Arrays.asList(newRequests));
+            replaceRequestList(requests);
+        }
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_replaceRequests", UtilsTime.getNanoTime() - tsStart);
+        }
+    }
+
+    public synchronized void replaceRequests_reworked(@NonNull final String[] newRequests) {
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
+
+        if (newRequests != null) {
+            storageWriteRequestQueue(Utils.joinCountlyStoreArray_reworked(newRequests, DELIMITER), false);
+        }
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_replaceRequests", UtilsTime.getNanoTime() - tsStart);
+        }
+    }
+
+    public synchronized void replaceRequestList(@NonNull final List<String> newRequests) {
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
+
+        if (newRequests != null) {
+            storageWriteRequestQueue(Utils.joinCountlyStore(newRequests, DELIMITER), false);
+        }
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_replaceRequestList", UtilsTime.getNanoTime() - tsStart);
         }
     }
 
@@ -398,15 +665,24 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
      */
     // TODO:
     void addEvent(final Event event) {
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
+
         if (configurationProvider != null && !configurationProvider.getTrackingEnabled()) {
             L.w("[CountlyStore] addEvent, Tracking config is disabled, event will not be added to the request queue.");
             return;
         }
 
         final List<Event> events = getEventList();
-        if (events.size() < MAX_EVENTS) {
+        if (events.size() < MAX_EVENTS) {//todo looks weird
             events.add(event);
-            setEventData(joinEvents(events, DELIMITER));
+            writeEventDataToStorage(joinEvents(events, DELIMITER, pcc));
+        }
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_addEvent", UtilsTime.getNanoTime() - tsStart);
         }
     }
 
@@ -415,7 +691,7 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
      *
      * @param eventData
      */
-    void setEventData(String eventData) {
+    void writeEventDataToStorage(String eventData) {
         storageWriteEventQueue(eventData, false);
     }
 
@@ -474,29 +750,20 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
      * @param sum sum associated with the custom event, if not used, pass zero.
      * NaN and infinity values will be quietly ignored.
      */
-    public void recordEventToEventQueue(final String key, final Map<String, Object> segmentation, final int count, final double sum, final double dur, final long timestamp, final int hour, final int dow, final @NonNull String eventID, final @Nullable String previousViewId,
+    public void recordEventToEventQueue(@NonNull final String key, @Nullable final Map<String, Object> segmentation, final int count, final double sum, final double dur, final long timestamp, final int hour, final int dow, final @NonNull String eventID, final @Nullable String previousViewId,
         final @Nullable String currentViewId, final @Nullable String previousEventId) {
-        Map<String, Object> segmentationObject = null;
-        Map<String, Integer> segmentationInt = null;
-        Map<String, Double> segmentationDouble = null;
-        Map<String, Boolean> segmentationBoolean = null;
 
-        if (segmentation != null && segmentation.size() > 0) {
-            segmentationObject = new HashMap<>();
-            segmentationInt = new HashMap<>();
-            segmentationDouble = new HashMap<>();
-            segmentationBoolean = new HashMap<>();
-            Map<String, Object> segmentationReminder = new HashMap<>();
+        L.d("[CountlyStore] recordEventToEventQueue, key[" + key + "], segmentation[" + segmentation + "], count[" + count + "], sum[" + sum + "], dur[" + dur + "], timestamp[" + timestamp + "], hour[" + hour + "], dow[" + dow + "]");
+        L.d("[CountlyStore] recordEventToEventQueue, eventID[" + eventID + "], previousViewId[" + previousViewId + "], currentViewId[" + currentViewId + "], previousEventId[" + previousEventId + "]");
 
-            Utils.fillInSegmentation(segmentation, segmentationObject, segmentationInt, segmentationDouble, segmentationBoolean, segmentationReminder);
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
         }
 
         final Event event = new Event();
         event.key = key;
-        event.segmentation = segmentationObject;
-        event.segmentationDouble = segmentationDouble;
-        event.segmentationInt = segmentationInt;
-        event.segmentationBoolean = segmentationBoolean;
+        event.segmentation = segmentation;
         event.timestamp = timestamp;
         event.hour = hour;
         event.dow = dow;
@@ -509,6 +776,10 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
         event.peid = previousEventId;
 
         addEvent(event);
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_recordEventToEventQueue", UtilsTime.getNanoTime() - tsStart);
+        }
     }
 
     /**
@@ -517,12 +788,21 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
      *
      * @param eventsToRemove collection containing the events to remove from the local store
      */
-    public synchronized void removeEvents(final Collection<Event> eventsToRemove) {
+    public synchronized void removeEvents(final List<Event> eventsToRemove) {
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
+
         if (eventsToRemove != null && eventsToRemove.size() > 0) {
             final List<Event> events = getEventList();
             if (events.removeAll(eventsToRemove)) {
-                storageWriteEventQueue(joinEvents(events, DELIMITER), false);
+                storageWriteEventQueue(joinEvents(events, DELIMITER, pcc), false);
             }
+        }
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_removeEvents", UtilsTime.getNanoTime() - tsStart);
         }
     }
 
@@ -534,12 +814,23 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
      * @param delimiter delimiter to use, should not be something that can be found in URL-encoded JSON string
      */
     @SuppressWarnings("SameParameterValue")
-    static String joinEvents(final Collection<Event> collection, final String delimiter) {
-        final List<String> strings = new ArrayList<>();
+    static String joinEvents(final List<Event> collection, final String delimiter, PerformanceCounterCollector pcc) {
+        long tsStart = 0L;
+        if (pcc != null) {
+            tsStart = UtilsTime.getNanoTime();
+        }
+
+        final List<String> strings = new ArrayList<>(collection.size());
         for (Event e : collection) {
             strings.add(e.toJSON().toString());
         }
-        return Utils.joinCountlyStore(strings, delimiter);
+        String ret = Utils.joinCountlyStore(strings, delimiter);
+
+        if (pcc != null) {
+            pcc.TrackCounterTimeNs("CountlyStore_joinEvents", UtilsTime.getNanoTime() - tsStart);
+        }
+
+        return ret;
     }
 
     public static synchronized void cachePushData(String id_key, String index_key, Context context) {
@@ -565,16 +856,6 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
         spe.remove(CACHED_PUSH_ACTION_ID);
         spe.remove(CACHED_PUSH_ACTION_INDEX);
         spe.apply();
-    }
-
-    public static void cacheLastMessagingMode(int mode, Context context) {
-        SharedPreferences sp = createPreferencesPush(context);
-        sp.edit().putInt(CACHED_PUSH_MESSAGING_MODE, mode).apply();
-    }
-
-    public static int getLastMessagingMode(Context context) {
-        SharedPreferences sp = createPreferencesPush(context);
-        return sp.getInt(CACHED_PUSH_MESSAGING_MODE, -1);
     }
 
     public static void storeMessagingProvider(int provider, Context context) {
@@ -680,7 +961,7 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
             return true;
         }
 
-        if (preferencesPush_.getInt(CACHED_PUSH_MESSAGING_MODE, -100) != -100) {
+        if (preferences_.getString(PREFERENCE_HEALTH_CHECK_STATE, null) != null) {
             return true;
         }
 
@@ -698,5 +979,36 @@ public class CountlyStore implements StorageProvider, EventQueueProvider {
         }
 
         return false;
+    }
+
+    public @NonNull String getHealthCheckCounterState() {
+        if (explicitStorageModeEnabled) {
+            //L.v("[CountlyStore] Returning health check state from cache");
+            if (esHealthCheckCache == null) {
+                L.v("[CountlyStore] Reading initial health check state from storage");
+                esHealthCheckCache = preferences_.getString(PREFERENCE_HEALTH_CHECK_STATE, "");
+            }
+
+            return esHealthCheckCache;
+        } else {
+            //L.v("[CountlyStore] Returning health check state from preferences");
+            return preferences_.getString(PREFERENCE_HEALTH_CHECK_STATE, "");
+        }
+    }
+
+    public void setHealthCheckCounterState(@NonNull String counterState) {
+        if (explicitStorageModeEnabled) {
+            L.v("[CountlyStore] Writing health check state to cache");
+            esHealthCheckCache = counterState;
+        } else {
+            L.v("[CountlyStore] Writing health check state to preferences");
+            SharedPreferences.Editor editor = preferences_.edit().putString(PREFERENCE_HEALTH_CHECK_STATE, counterState);
+
+            editor.apply();
+        }
+    }
+
+    public int getMaxRequestQueueSize() {
+        return maxRequestQueueSize;
     }
 }

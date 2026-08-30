@@ -4,13 +4,6 @@ import android.app.UiModeManager;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.os.Build;
-import android.util.Log;
-
-import java.util.ArrayList;
-import org.json.JSONArray;
-import org.json.JSONException;
-import org.json.JSONObject;
-
 import android.util.Base64;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -20,20 +13,21 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.security.SecureRandom;
-import java.util.Collection;
-import java.util.Iterator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import org.json.JSONException;
-import org.json.JSONObject;
 
 import static android.content.Context.UI_MODE_SERVICE;
 
 public class Utils {
+    /**
+     * This is a communication url between web views and the SDK
+     */
+    protected static final String COMM_URL = "https://countly_action_event";
     private static final ExecutorService bg = Executors.newSingleThreadExecutor();
 
     public static Future<?> runInBackground(Runnable runnable) {
@@ -45,35 +39,86 @@ public class Utils {
     }
 
     /**
-     * Joins objects with a separator
-     *
-     * @param objects objects to join
-     * @param separator separator to use
-     * @return resulting string
-     */
-    static <T> String join(final Collection<T> objects, @NonNull final String separator) {
-        StringBuilder sb = new StringBuilder();
-        Iterator<T> iter = objects.iterator();
-        while (iter.hasNext()) {
-            sb.append(iter.next());
-            if (iter.hasNext()) {
-                sb.append(separator);
-            }
-        }
-        return sb.toString();
-    }
-
-    /**
      * Joins all the strings in the specified collection into a single string with the specified delimiter.
      * Used in countlyStore
      */
-    static String joinCountlyStore(final Collection<String> collection, final String delimiter) {
-        final StringBuilder builder = new StringBuilder();
+    static String joinCountlyStore(@NonNull final List<String> collection, @NonNull final String delimiter) {
+        int targetCapacity = collection.size() == 0 ? 0 : collection.size() * collection.get(0).length();
+        final StringBuilder builder = new StringBuilder(targetCapacity);
 
         int i = 0;
         for (String s : collection) {
             builder.append(s);
             if (++i < collection.size()) {
+                builder.append(delimiter);
+            }
+        }
+
+        return builder.toString();
+    }
+
+    static String joinCountlyStore_reworked(@NonNull final List<String> collection, @NonNull final String delimiter) {
+        return joinCountlyStore_reworked(collection, delimiter, 0);
+    }
+
+    /**
+     * Joins all the strings in the specified collection into a single string with the specified delimiter.
+     * Used in countlyStore
+     * todo: Add tests for this
+     */
+    static String joinCountlyStore_reworked(@NonNull final List<String> collection, @NonNull final String delimiter, int startingEntry) {
+        int cSize = collection.size();
+        int targetCapacity;
+        if (cSize == 0) {
+            targetCapacity = 0;
+        } else if (cSize == 1) {
+            targetCapacity = cSize * collection.get(0).length();
+        } else {
+            targetCapacity = cSize * collection.get(0).length() + (cSize * delimiter.length());
+        }
+
+        final StringBuilder builder = new StringBuilder(targetCapacity);
+
+        int i = startingEntry;
+        for (int a = startingEntry; a < cSize; a++) {
+            builder.append(collection.get(a));
+            if (++i < cSize) {
+                builder.append(delimiter);
+            }
+        }
+
+        return builder.toString();
+    }
+
+    static String joinCountlyStoreArray_reworked(@NonNull final String[] collection, @NonNull final String delimiter) {
+        return joinCountlyStoreArray_reworked(collection, delimiter, 0);
+    }
+
+    /**
+     * todo: Add tests for this
+     *
+     * @param collection
+     * @param delimiter
+     * @param startingEntry
+     * @return
+     */
+    static String joinCountlyStoreArray_reworked(@NonNull final String[] collection, @NonNull final String delimiter, int startingEntry) {
+        int cSize = collection.length;
+        int targetCapacity;
+        if (cSize == 0) {
+            targetCapacity = 0;
+        } else if (cSize == 1) {
+            targetCapacity = cSize * collection[0].length();
+        } else {
+            targetCapacity = cSize * collection[0].length() + (cSize * delimiter.length());
+        }
+
+        final StringBuilder builder = new StringBuilder(targetCapacity);
+
+        int i = startingEntry;
+        for (int a = startingEntry; a < cSize; a++) {
+            builder.append(collection[a]);
+            if (++i < cSize) {
                 builder.append(delimiter);
             }
         }
@@ -87,7 +132,7 @@ public class Utils {
      * @param str string to check
      * @return true if null or empty string, false otherwise
      */
-    public static boolean isEmpty(String str) {
+    public static boolean isNullOrEmpty(String str) {
         return str == null || "".equals(str);
     }
 
@@ -97,15 +142,16 @@ public class Utils {
      * @param str string to check
      * @return false if null or empty string, true otherwise
      */
-    public static boolean isNotEmpty(String str) {
-        return !isEmpty(str);
+    public static boolean isNotNullOrEmpty(String str) {
+        return !isNullOrEmpty(str);
     }
 
     /**
      * Returns true if the version you are checking is at or below the build version
      *
-     * @param version
-     * @return
+     * @param version version to check
+     * @return true if the version you are checking is at or below the build version
+     * @deprecated This method is deprecated and will be removed in the future
      */
     @androidx.annotation.ChecksSdkIntAtLeast(parameter = 0)
     public static boolean API(int version) {
@@ -186,180 +232,6 @@ public class Utils {
         return b64Value + timestamp;
     }
 
-    static <T> boolean isUnsupportedDataType(T value) {
-        if (value.getClass().isArray()) {
-            return isUnsupportedType(value.getClass().getComponentType());
-        }
-
-        return isUnsupportedType(value.getClass());
-    }
-
-    /**
-     * Removes unsupported data types
-     *
-     * @param data
-     * @return returns true if any entry had been removed
-     */
-    static boolean removeUnsupportedDataTypes(Map<String, Object> data) {
-        if (data == null) {
-            return false;
-        }
-
-        boolean removed = false;
-
-        for (Iterator<Map.Entry<String, Object>> it = data.entrySet().iterator(); it.hasNext(); ) {
-            Map.Entry<String, Object> entry = it.next();
-            String key = entry.getKey();
-            Object value = entry.getValue();
-
-            if (key == null || key.isEmpty() || isUnsupportedDataType(value)) {
-                //found unsupported data type or null key or value, removing
-                it.remove();
-                removed = true;
-            }
-        }
-
-        if (removed) {
-            Countly.sharedInstance().L.w("[Utils] Unsupported data types were removed from provided segmentation");
-        }
-
-        return removed;
-    }
-
-    /**
-     * Serialize Map implementation with supported types
-     * @param map Implementation of Map interface which holds allowed data types
-     * @return serialization result as JSONObject
-     */
-    static JSONObject serialize(Map map) throws JSONException {
-        JSONObject serializedMap = new JSONObject();
-        for (Object key : map.keySet()) {
-            Object value = map.get(key);
-            if (value.getClass().isArray()) {
-                serializedMap.put((String)key, serialize((Object[])value));
-            } else if (value instanceof List) {
-                serializedMap.put((String)key, serialize((List)value));
-            } else {
-                putActualType(serializedMap, (String)key, value);
-            }
-        }
-
-        return serializedMap;
-    }
-
-    /**
-     * Serialize List implementation with supported types
-     * @param list Implementation of List interface which holds allowed data types
-     * @return serialization result as JSONArray
-     */
-    static JSONArray serialize(List list) throws JSONException {
-        if (list.isEmpty()) return new JSONArray();
-        // Check type of list elements
-        if (isUnsupportedType(list.get(0).getClass())) {
-            throw new JSONException("List constructed from " + list.get(0).getClass().getName() +
-                                        " is unsupported for proper serialization");
-        }
-
-        JSONArray serializedList = new JSONArray();
-        for (Object element : list) {
-            putActualType(serializedList, element);
-        }
-
-        return serializedList;
-    }
-
-    /**
-     * Serialize array of supported types
-     * @param array array of allowed data type
-     * @return serialization result as JSONArray
-     */
-    static JSONArray serialize(Object[] array) throws JSONException {
-        // Type of array should be already checked
-        JSONArray serializedArray = new JSONArray();
-        for (Object element : array) {
-            putActualType(serializedArray, element);
-        }
-
-        return serializedArray;
-    }
-
-    /**
-     * Wrapper around JSONObject.opt(String) which perform special handling of JSONArray type (decoded as ArrayList)
-     * @param json JSONObject for opt(String) call
-     * @param key key for accessing value
-     * @return value for specified key
-     * @throws JSONException
-     */
-    static Object optActualType(JSONObject json, String key) throws JSONException {
-        Object value = json.opt(key);
-        if (value instanceof JSONArray) {
-            ArrayList actualValue = new ArrayList();
-            for (int index = 0; index < ((JSONArray) value).length(); ++index) {
-                actualValue.add(((JSONArray) value).get(index));
-            }
-
-            return actualValue;
-        }
-
-        // For now I think we don't need further decoding
-        return value;
-    }
-
-    /**
-     * Used for quickly sorting segments into their respective data type
-     *
-     * @param allSegm
-     * @param segmStr
-     * @param segmInt
-     * @param segmDouble
-     * @param segmBoolean
-     */
-    protected static synchronized void fillInSegmentation(Map<String, Object> allSegm, Map<String, Object> segmObj, Map<String, Integer> segmInt, Map<String, Double> segmDouble, Map<String, Boolean> segmBoolean,
-        Map<String, Object> reminder) {
-        for (Map.Entry<String, Object> pair : allSegm.entrySet()) {
-            String key = pair.getKey();
-            Object value = pair.getValue();
-
-            if (value instanceof Integer) {
-                segmInt.put(key, (Integer) value);
-            } else if (value instanceof Double) {
-                segmDouble.put(key, (Double) value);
-            } else if (value instanceof Boolean) {
-                segmBoolean.put(key, (Boolean) value);
-            } else if (!isUnsupportedDataType(value)) {
-                segmObj.put(key, value);
-            } else {
-                if (reminder != null) {
-                    reminder.put(key, value);
-                }
-            }
-        }
-    }
-
-    /**
-     * Utility method to fill JSONObject with supplied objects for supplied keys.
-     * Fills json only with non-null and non-empty key/value pairs.
-     *
-     * @param json JSONObject to fill
-     * @param objects varargs of this kind: key1, value1, key2, value2, ...
-     */
-    static void fillJSONIfValuesNotEmpty(final JSONObject json, final String... objects) {
-        try {
-            if (objects.length > 0 && objects.length % 2 == 0) {
-                for (int i = 0; i < objects.length; i += 2) {
-                    final String key = objects[i];
-                    final String value = objects[i + 1];
-                    if (value != null && value.length() > 0) {
-                        json.put(key, value);
-                    }
-                }
-            }
-        } catch (JSONException ignored) {
-            // shouldn't ever happen when putting String objects into a JSONObject,
-            // it can only happen when putting NaN or INFINITE doubles or floats into it
-        }
-    }
-
     //https://stackoverflow.com/a/40310535
 
     /**
@@ -398,86 +270,167 @@ public class Utils {
     }
 
     /**
-     * Used for checking if value type can't be serialized
+     * This function checks if a request is older than an accepted duration.
+     * As the expected duration you should use the developer provided 'dropAgeHours'
      *
-     * @return
+     * @param request request string to check
+     * @param dropAgeHours oldness threshold (in hours)
+     * @return true if old, false if not
      */
-    protected static boolean isUnsupportedType(Class type) {
-        if (!(Boolean.class.isAssignableFrom(type) ||
-              Character.class.isAssignableFrom(type) ||
-              Short.class.isAssignableFrom(type) ||
-              Integer.class.isAssignableFrom(type) ||
-              Long.class.isAssignableFrom(type) ||
-              String.class.isAssignableFrom(type) ||
-              List.class.isAssignableFrom(type))) {
-            return true;
+    public static boolean isRequestTooOld(@NonNull final String request, final int dropAgeHours, @NonNull final String messagePrefix, final @NonNull ModuleLog L) {
+        if (dropAgeHours <= 0) {
+            L.v(messagePrefix + " isRequestTooOld, No request drop age set. Request will bypass age checks");
+            return false;
         }
 
-        return false;
-    }
+        // starting index
+        int timestampStartIndex = request.indexOf("&timestamp=");
 
-    protected static void putActualType(JSONObject json, String key, Object value) throws JSONException {
-        if (value instanceof Boolean) {
-            json.put(key, (boolean) value);
-        } else if (value instanceof Character) {
-            json.put(key, Character.toString((char) value));
-        } else if (value instanceof Short) {
-            json.put(key, (int) value);
-        } else if (value instanceof Integer) {
-            json.put(key, (int) value);
-        } else if (value instanceof Long) {
-            json.put(key, (long) value);
-        } else if (value instanceof Float || value instanceof Double) {
-            json.put(key, (double) value);
-        } else if (value instanceof String) {
-            json.put(key, (String) value);
-        } else {
-            throw new JSONException("Unsupported for proper serialization type " + value.getClass().getName());
+        if (timestampStartIndex == -1) {
+            L.w(messagePrefix + " isRequestTooOld, No timestamp in request");
+            return false;
         }
-    }
 
-    protected static void putActualType(JSONArray json, Object value) throws JSONException {
-        if (value instanceof Boolean) {
-            json.put((boolean) value);
-        } else if (value instanceof Character) {
-            json.put(Character.toString((char) value));
-        } else if (value instanceof Short || value instanceof Integer) {
-            json.put((int) value);
-        } else if (value instanceof Long) {
-            json.put((long) value);
-        } else if (value instanceof Float || value instanceof Double) {
-            json.put((double) value);
-        } else if (value instanceof String) {
-            json.put((String) value);
-        } else {
-            throw new JSONException("Unsupported for proper serialization type " + value.getClass().getName());
+        try {
+            // starting index +11 gets to the end of the tag and then +13 to get timestamp
+            long requestTimestampMs = Long.parseLong(request.substring(timestampStartIndex + 11, timestampStartIndex + 24));
+
+            // calculate the threshold timestamp by subtracting dropAgeHours from the current time
+            long thresholdTimestampMs = UtilsTime.currentTimestampMs() - (dropAgeHours * 3_600_000L); // 1 hour = 3600000 milliseconds
+
+            // check if the request's timestamp is older than the threshold
+            boolean result = requestTimestampMs < thresholdTimestampMs;
+
+            if (result) {
+                long timeGapMs = thresholdTimestampMs - requestTimestampMs;
+                String message = formatTimeDifference(timeGapMs);
+
+                L.v(messagePrefix + " isRequestTooOld, This request is " + message + " older than acceptable time frame");
+            }
+
+            return result;
+        } catch (NumberFormatException e) {
+            L.w(messagePrefix + " isRequestTooOld, Timestamp is not long");
+            return false;
         }
     }
 
     /**
-     * Checks and transforms the provided Object if it does not
-     * comply with the key count limit.
+     * For a given milliseconds this returns a String message that gives the closest coherent timeframe back
      *
-     * @param maxCount Int @NonNull - max number of keys allowed
-     * @param L ModuleLog @NonNull - Logger function
-     * @param moduleTag String @NonNull - name of the module this function was called
-     * @param segmentation Map<String, Object> @Nullable- segmentation that will be checked
+     * @param differenceMs - long milliseconds
+     * @return String message
      */
-    static void truncateSegmentationValues(@Nullable final Map<String, Object> segmentation, final int maxCount, @NonNull final String moduleTag, final @NonNull ModuleLog L) {
-        if (segmentation == null) {
-            return;
+    public static String formatTimeDifference(final long differenceMs) {
+        long seconds = differenceMs / 1000;
+        long minutes = seconds / 60;
+        long hours = minutes / 60;
+        long days = hours / 24;
+        long months = days / 30;
+
+        if (months > 0) {
+            long remainingDays = days % 30;
+            return months + " month(s) and " + remainingDays + " day(s)";
+        } else if (days > 0) {
+            long remainingHours = hours % 24;
+            return days + " day(s) and " + remainingHours + " hour(s)";
+        } else if (hours > 0) {
+            return hours + " hour(s)";
+        } else if (minutes > 0) {
+            return minutes + " minute(s)";
+        } else if (seconds > 0) {
+            return seconds + " second(s)";
+        } else {
+            return differenceMs + " millisecond(s)";
+        }
+    }
+
+    /**
+     * Given a String value, it would return a part of it and the given string without that part
+     * Ex. extractValueFromString("hey&a=b&c", "a=", "&") would return ["hey&c","b"]
+     *
+     * @param data - string value to be precessed
+     * @param startStr - the string that comes just before the thing you want to extract
+     * @param endStr - the string that where you would like to en your extraction
+     * @return - returns a  [data, null] if no extraction. Else String[] with the (data - startStr - extractedStr) and extracted str as second item.
+     */
+    static String[] extractValueFromString(@NonNull String data, @NonNull String startStr, @NonNull String endStr) {
+        int startingIndex = data.indexOf(startStr);
+        if (startingIndex != -1) {
+            // capture first part without starting str
+            String initialPart = data.substring(0, startingIndex);
+
+            // end of starting string
+            startingIndex += startStr.length();
+
+            // check if ending string exists
+            int endingStrIndex = data.indexOf(endStr, startingIndex);
+
+            // the string we are looking for is at the end
+            if (endingStrIndex == -1) {
+                return new String[] { initialPart, data.substring(startingIndex) };
+            }
+
+            // if ending str exists
+            return new String[] { initialPart + data.substring(endingStrIndex), data.substring(startingIndex, endingStrIndex) };
         }
 
-        Iterator<Map.Entry<String, Object>> iterator = segmentation.entrySet().iterator();
-        while (iterator.hasNext()) {
-            if (segmentation.size() > maxCount) {
-                Map.Entry<String, Object> value = iterator.next();
-                String key = value.getKey();
-                L.w(moduleTag + ", Value exceeded the maximum segmentation count key:[" + key + "]");
-                iterator.remove();
-            } else {
-                break;
-            }
+        // if startStr does not exist just return empty string[]
+        return new String[] { data, null };
+    }
+
+    /**
+     * Splits a given request into key-value pairs
+     *
+     * @param request - request string to be split
+     * @return - returns a map of key-value pairs
+     */
+    public static @NonNull Map<String, String> splitIntoParams(@Nullable String request, @NonNull ModuleLog L) {
+        assert L != null;
+
+        Map<String, String> params = new HashMap<>();
+
+        if (request == null || request.isEmpty()) {
+            return params;
         }
+
+        String[] entries = request.split("&");
+
+        for (String entry : entries) {
+            String[] parts = entry.split("=");
+            if (parts.length != 2) {
+                L.w("splitIntoParams, Param entry can't be split: [" + entry + "]");
+                continue;
+            }
+
+            params.put(parts[0], parts[1]);
+        }
+
+        return params;
+    }
+
+    /**
+     * Combines a map of key-value pairs into a request string
+     * reversed version of {@link #splitIntoParams}
+     *
+     * @param params - map of key-value pairs
+     * @return - returns a request string
+     */
+    public static @NonNull String combineParamsIntoRequest(@NonNull Map<String, String> params) {
+        assert params != null;
+
+        StringBuilder sb = new StringBuilder(100);
+
+        for (Map.Entry<String, String> pair : params.entrySet()) {
+            if (sb.length() > 0) {
+                sb.append('&');
+            }
+
+            sb.append(pair.getKey());
+            sb.append('=');
+            sb.append(pair.getValue());
+        }
+
+        return sb.toString();
     }
 }

@@ -6,12 +6,13 @@ plugins {
 }
 
 android {
-  compileSdkVersion 33
+  namespace "ly.count.android.demo.kotlin"
+  compileSdkVersion 35
 
   defaultConfig {
     applicationId "ly.count.android.demo.kotlin"
-    minSdkVersion 17
-    targetSdkVersion 33
+    minSdk 21
+    targetSdkVersion 35
     versionCode 1
     versionName "1.0"
 
@@ -24,14 +25,7 @@ android {
       proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
     }
   }
-  compileOptions {
-    sourceCompatibility JavaVersion.VERSION_1_8
-    targetCompatibility JavaVersion.VERSION_1_8
-  }
-
-  kotlinOptions {
-    jvmTarget = '1.8'
-  }
+  
   dataBinding {
     enabled = true
   }

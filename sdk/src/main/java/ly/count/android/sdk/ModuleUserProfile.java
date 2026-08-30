@@ -3,11 +3,15 @@ package ly.count.android.sdk;
 import androidx.annotation.NonNull;
 import java.io.File;
 import java.io.UnsupportedEncodingException;
-import java.net.URL;
-import java.net.URLDecoder;
+import java.lang.reflect.Array;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -17,20 +21,14 @@ public class ModuleUserProfile extends ModuleBase {
     static final String EMAIL_KEY = "email";
     static final String ORG_KEY = "organization";
     static final String PHONE_KEY = "phone";
-    static final String PICTURE_KEY = "picture";
-    static final String PICTURE_PATH_KEY = "picturePath";
+    static final String PICTURE_KEY = "picture";//the one sending the url
+    static final String PICTURE_PATH_KEY = "picturePath";//path to a local file
     static final String GENDER_KEY = "gender";
     static final String BYEAR_KEY = "byear";
     static final String CUSTOM_KEY = "custom";
-
-    String[] namedFields = new String[] { NAME_KEY, USERNAME_KEY, EMAIL_KEY, ORG_KEY, PHONE_KEY, PICTURE_KEY, PICTURE_PATH_KEY, GENDER_KEY, BYEAR_KEY };
-
+    String[] namedFields = { NAME_KEY, USERNAME_KEY, EMAIL_KEY, ORG_KEY, PHONE_KEY, PICTURE_KEY, PICTURE_PATH_KEY, GENDER_KEY, BYEAR_KEY };
     boolean isSynced = true;
-
-    JSONObject dataStore = new JSONObject();
-
     UserProfile userProfileInterface;
-
     //fields from the old object
     String name;
     String username;
@@ -49,37 +47,6 @@ public class ModuleUserProfile extends ModuleBase {
         L.v("[ModuleUserProfile] Initialising");
 
         userProfileInterface = new UserProfile();
-    }
-
-    //todo refactor these calls after UserData.java has been removed
-
-    //for url query parsing
-    //this looks to be for internal use only
-    //used when performing requests to get the set picture path
-    static String getPicturePathFromQuery(URL url) {
-        String query = url.getQuery();
-
-        if (query == null) {
-            //assume no query part in url
-            return "";
-        }
-
-        String[] pairs = query.split("&");
-        String ret = "";
-        if (url.getQuery().contains(PICTURE_PATH_KEY)) {
-            for (String pair : pairs) {
-                int idx = pair.indexOf("=");
-                if (pair.substring(0, idx).equals(PICTURE_PATH_KEY)) {
-                    try {
-                        ret = URLDecoder.decode(pair.substring(idx + 1), "UTF-8");
-                    } catch (UnsupportedEncodingException e) {
-                        ret = "";
-                    }
-                    break;
-                }
-            }
-        }
-        return ret;
     }
 
     /**
@@ -188,7 +155,8 @@ public class ModuleUserProfile extends ModuleBase {
 
             JSONObject ob;
             if (custom != null) {
-                ob = new JSONObject(custom);
+                UtilsInternalLimits.truncateSegmentationValues(custom, _cly.config_.sdkInternalLimits.maxSegmentationValues, "[ModuleUserProfile] toJSON", _cly.L);
+                ob = toJSONObject(custom, Collections.newSetFromMap(new IdentityHashMap<>()));
             } else {
                 ob = new JSONObject();
             }
@@ -199,10 +167,111 @@ public class ModuleUserProfile extends ModuleBase {
             }
             json.put(CUSTOM_KEY, ob);
         } catch (JSONException e) {
-            Countly.sharedInstance().L.w("[UserData] Got exception converting an UserData to JSON", e);
+            L.w("[UserData] Got exception converting an UserData to JSON", e);
+            return null;
         }
 
         return json;
+    }
+
+    private JSONObject toJSONObject(Map<?, ?> values, Set<Object> ancestors) throws JSONException {
+        enterJSONContainer(values, ancestors);
+        try {
+            JSONObject result = new JSONObject();
+            for (Map.Entry<?, ?> entry : values.entrySet()) {
+                if (!(entry.getKey() instanceof String)) {
+                    throw new JSONException("JSON object keys must be strings");
+                }
+                result.put((String) entry.getKey(), toJSONValue(entry.getValue(), ancestors));
+            }
+            return result;
+        } finally {
+            ancestors.remove(values);
+        }
+    }
+
+    private JSONArray toJSONArray(Iterable<?> values, Set<Object> ancestors) throws JSONException {
+        enterJSONContainer(values, ancestors);
+        try {
+            JSONArray result = new JSONArray();
+            for (Object value : values) {
+                result.put(toJSONValue(value, ancestors));
+            }
+            return result;
+        } finally {
+            ancestors.remove(values);
+        }
+    }
+
+    private Object toJSONValue(Object value, Set<Object> ancestors) throws JSONException {
+        if (value == null) {
+            throw new JSONException("JSON values must not be null; use JSONObject.NULL for JSON null");
+        }
+        if (value == JSONObject.NULL || value instanceof String || value instanceof Boolean) {
+            return value;
+        }
+        if (value instanceof Number) {
+            if (value instanceof Double && !Double.isFinite((Double) value)) {
+                throw new JSONException("JSON numbers must be finite");
+            }
+            if (value instanceof Float && !Float.isFinite((Float) value)) {
+                throw new JSONException("JSON numbers must be finite");
+            }
+            return value;
+        }
+        if (value instanceof Map) {
+            return toJSONObject((Map<?, ?>) value, ancestors);
+        }
+        if (value instanceof JSONObject) {
+            JSONObject source = (JSONObject) value;
+            enterJSONContainer(source, ancestors);
+            try {
+                JSONObject result = new JSONObject();
+                Iterator<String> keys = source.keys();
+                while (keys.hasNext()) {
+                    String key = keys.next();
+                    result.put(key, toJSONValue(source.get(key), ancestors));
+                }
+                return result;
+            } finally {
+                ancestors.remove(source);
+            }
+        }
+        if (value instanceof List) {
+            return toJSONArray((List<?>) value, ancestors);
+        }
+        if (value instanceof JSONArray) {
+            JSONArray source = (JSONArray) value;
+            enterJSONContainer(source, ancestors);
+            try {
+                JSONArray result = new JSONArray();
+                for (int i = 0; i < source.length(); i++) {
+                    result.put(toJSONValue(source.get(i), ancestors));
+                }
+                return result;
+            } finally {
+                ancestors.remove(source);
+            }
+        }
+        if (value.getClass().isArray()) {
+            enterJSONContainer(value, ancestors);
+            try {
+                JSONArray result = new JSONArray();
+                for (int i = 0; i < Array.getLength(value); i++) {
+                    result.put(toJSONValue(Array.get(value, i), ancestors));
+                }
+                return result;
+            } finally {
+                ancestors.remove(value);
+            }
+        }
+        throw new JSONException("Unsupported JSON value type: " + value.getClass().getName());
+    }
+
+    private void enterJSONContainer(Object value, Set<Object> ancestors) throws JSONException {
+        if (!ancestors.add(value)) {
+            throw new JSONException("Cyclic JSON containers are not supported");
+        }
     }
 
     /**
@@ -237,7 +306,7 @@ public class ModuleUserProfile extends ModuleBase {
                         }
                     }
                 } catch (JSONException e) {
-                    Countly.sharedInstance().L.w("[ModuleUserProfile] Got exception converting an Custom Json to Custom User data", e);
+                    L.w("[ModuleUserProfile] Got exception converting an Custom Json to Custom User data", e);
                 }
             }
         }
@@ -253,26 +322,47 @@ public class ModuleUserProfile extends ModuleBase {
     void modifyCustomData(String key, Object value, String mod) {
         try {
             if (!(value instanceof Double || value instanceof Integer || value instanceof String)) {
-                Countly.sharedInstance().L.w("[ModuleUserProfile] modifyCustomDataCommon, provided an unsupported type for 'value'");
+                L.w("[ModuleUserProfile] modifyCustomDataCommon, provided an unsupported type for 'value'");
+                return;
+            }
+
+            // apply user property filter
+            if (!UtilsListingFilters.applyUserPropertyFilter(key, configProvider)) {
+                L.w("[ModuleUserProfile] modifyCustomData, key: [" + key + "] is filtered out by user property filter, omitting call");
+                return;
+            }
+
+            Object valueAdded;
+            String truncatedKey = UtilsInternalLimits.truncateKeyLength(key, _cly.config_.sdkInternalLimits.maxKeyLength, _cly.L, "[ModuleUserProfile] modifyCustomData");
+            if (value instanceof String) {
+                valueAdded = UtilsInternalLimits.truncateValueSize((String) value, _cly.config_.sdkInternalLimits.maxValueSize, _cly.L, "[ModuleUserProfile] modifyCustomData");
+            } else if (UtilsInternalLimits.isSupportedDataType(value)) {
+                valueAdded = value;
+            } else {
+                L.w("[ModuleUserProfile] modifyCustomData, provided an unsupported type for key: [" + key + "], value: [" + value + "], type: [" + value.getClass().getSimpleName() + "], mod: [" + mod + "], omitting call");
                 return;
             }
 
             if (customMods == null) {
                 customMods = new HashMap<>();
             }
+
             JSONObject ob;
             if (!mod.equals("$pull") && !mod.equals("$push") && !mod.equals("$addToSet")) {
                 ob = new JSONObject();
-                ob.put(mod, value);
+                ob.put(mod, valueAdded);
             } else {
-                if (customMods.containsKey(key)) {
-                    ob = customMods.get(key);
+                if (customMods.containsKey(truncatedKey)) {
+                    ob = customMods.get(truncatedKey);
                 } else {
                     ob = new JSONObject();
                 }
-                ob.accumulate(mod, value);
+                ob.accumulate(mod, valueAdded);
             }
-            customMods.put(key, ob);
+
+            customMods.put(truncatedKey, ob);
+            applyUserPropertyCacheLimit(customMods);
+
             isSynced = false;
         } catch (JSONException e) {
             e.printStackTrace();
@@ -286,18 +376,34 @@ public class ModuleUserProfile extends ModuleBase {
      * @param data
      */
     void setPropertiesInternal(@NonNull Map<String, Object> data) {
-        if (data.size() == 0) {
-            Countly.sharedInstance().L.w("[ModuleUserProfile] setPropertiesInternal, no data was provided");
+        if (data.isEmpty()) {
+            L.w("[ModuleUserProfile] setPropertiesInternal, no data was provided");
             return;
         }
 
+        //todo recheck if in the future these can be <String, Object>
         Map<String, String> dataNamedFields = new HashMap<>();
         Map<String, Object> dataCustomFields = new HashMap<>();
 
         for (Map.Entry<String, Object> entry : data.entrySet()) {
             String key = entry.getKey();
             Object value = entry.getValue();
+
+            if (value == null) {
+                L.w("[ModuleUserProfile] setPropertiesInternal, provided value for key [" + key + "] is 'null'");
+                continue;
+            }
+
             boolean isNamed = false;
+
+            // limit to the picture path is applied when request is being made in the ConnectionProcessor
+            if (value instanceof String) {
+                if (key.equals(PICTURE_PATH_KEY) || key.equals(PICTURE_KEY)) {
+                    value = UtilsInternalLimits.truncateValueSize(value.toString(), _cly.config_.sdkInternalLimits.maxValueSizePicture, _cly.L, "[ModuleUserProfile] setPropertiesInternal");
+                } else {
+                    value = UtilsInternalLimits.truncateValueSize(value.toString(), _cly.config_.sdkInternalLimits.maxValueSize, _cly.L, "[ModuleUserProfile] setPropertiesInternal");
+                }
+            }
 
             for (String namedField : namedFields) {
                 if (namedField.equals(key)) {
@@ -309,7 +415,14 @@ public class ModuleUserProfile extends ModuleBase {
             }
 
             if (!isNamed) {
-                dataCustomFields.put(key, value);
+                // user property filter
+                if (!UtilsListingFilters.applyUserPropertyFilter(key, configProvider)) {
+                    L.w("[ModuleUserProfile] setPropertiesInternal, key: [" + key + "] is filtered out by user property filter, omitting call");
+                    continue;
+                }
+
+                String truncatedKey = UtilsInternalLimits.truncateKeyLength(key, _cly.config_.sdkInternalLimits.maxKeyLength, _cly.L, "[ModuleUserProfile] setPropertiesInternal");
+                dataCustomFields.put(truncatedKey, value);
             }
         }
 
@@ -320,9 +433,22 @@ public class ModuleUserProfile extends ModuleBase {
         if (custom == null) {
             custom = new HashMap<>();
         }
+
         custom.putAll(dataCustomFields);
+        applyUserPropertyCacheLimit(custom);
 
         isSynced = false;
+    }
+
+    private void applyUserPropertyCacheLimit(Map<String, ?> map) {
+        int cacheLimit = configProvider.getUserPropertyCacheLimit();
+        while (map.size() > cacheLimit) {
+            Iterator<String> iterator = map.keySet().iterator();
+            if (iterator.hasNext()) {
+                iterator.next();
+                iterator.remove();
+            }
+        }
     }
 
     /**
@@ -352,7 +478,7 @@ public class ModuleUserProfile extends ModuleBase {
         if (picturePath != null) {
             File sourceFile = new File(picturePath);
             if (!sourceFile.isFile()) {
-                Countly.sharedInstance().L.w("[UserData] Provided Picture path file [" + picturePath + "] can not be opened");
+                L.w("[UserData] Provided Picture path file [" + picturePath + "] can not be opened");
                 picturePath = null;
             }
         }
@@ -366,20 +492,29 @@ public class ModuleUserProfile extends ModuleBase {
             try {
                 byear = Integer.parseInt(data.get(ModuleUserProfile.BYEAR_KEY));
             } catch (NumberFormatException e) {
-                Countly.sharedInstance().L.w("[UserData] Incorrect byear number format");
+                L.w("[UserData] Incorrect byear number format");
                 byear = 0;
             }
         }
     }
 
     void saveInternal() {
-        Countly.sharedInstance().L.d("[ModuleUserProfile] saveInternal");
-        requestQueueProvider.sendUserData(getDataForRequest());
+        L.d("[ModuleUserProfile] saveInternal");
+        String cachedUserData = getDataForRequest();
+        if (cachedUserData.isEmpty()) {
+            L.d("[ModuleUserProfile] saveInternal, no user data to save");
+            clearInternal();
+            return;
+        }
+
+        _cly.moduleRequestQueue.sendEventsIfNeeded(true);
+
+        requestQueueProvider.sendUserData(cachedUserData);
         clearInternal();
     }
 
     void clearInternal() {
-        Countly.sharedInstance().L.d("[ModuleUserProfile] clearInternal");
+        L.d("[ModuleUserProfile] clearInternal");
 
         name = null;
         username = null;
@@ -481,8 +616,10 @@ public class ModuleUserProfile extends ModuleBase {
             }
         }
 
-        /* Create array property, if property does not exist and add value to array
+        /**
+         * Create array property, if property does not exist and add value to array
          * You can only use it on array properties or properties that do not exist yet
+         *
          * @param key String with property name for array property
          * @param value String with value to add to array
          */
@@ -492,8 +629,10 @@ public class ModuleUserProfile extends ModuleBase {
             }
         }
 
-        /* Create array property, if property does not exist and add value to array, only if value is not yet in the array
+        /**
+         * Create array property, if property does not exist and add value to array, only if value is not yet in the array
          * You can only use it on array properties or properties that do not exist yet
+         *
          * @param key String with property name for array property
          * @param value String with value to add to array
          */
@@ -503,8 +642,10 @@ public class ModuleUserProfile extends ModuleBase {
             }
         }
 
-        /* Create array property, if property does not exist and remove value from array
+        /**
+         * Create array property, if property does not exist and remove value from array
          * You can only use it on array properties or properties that do not exist yet
+         *
          * @param key String with property name for array property
          * @param value String with value to remove from array
          */
@@ -556,7 +697,7 @@ public class ModuleUserProfile extends ModuleBase {
             }
         }
 
-        /*
+        /**
          * Send provided values to server
          */
         public void save() {

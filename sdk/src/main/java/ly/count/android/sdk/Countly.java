@@ -24,10 +24,13 @@ package ly.count.android.sdk;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.Application;
+import android.content.ComponentCallbacks;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.os.Bundle;
 import androidx.annotation.NonNull;
+import androidx.lifecycle.Lifecycle;
+import androidx.lifecycle.ProcessLifecycleOwner;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -44,8 +47,7 @@ import java.util.concurrent.TimeUnit;
  */
 public class Countly {
 
-    private final String DEFAULT_COUNTLY_SDK_VERSION_STRING = "23.6.0";
-
+    private final String DEFAULT_COUNTLY_SDK_VERSION_STRING = "26.1.1";
     /**
      * Used as request meta data on every request
      */
@@ -89,15 +91,19 @@ public class Countly {
      * Determines how many custom events can be queued locally before
      * an attempt is made to submit them to a Count.ly server.
      */
-    static int EVENT_QUEUE_SIZE_THRESHOLD = 100;
+    int EVENT_QUEUE_SIZE_THRESHOLD = 100;
 
     /**
      * How often onTimer() is called. This is the default value.
      */
-    private static final long TIMER_DELAY_IN_SECONDS = 60;
+    protected static final long TIMER_DELAY_IN_SECONDS = 60;
 
     protected static String[] publicKeyPinCertificates;
     protected static String[] certificatePinCertificates;
+
+    interface LifecycleObserver {
+        boolean LifeCycleAtleastStarted();
+    }
 
     /**
      * Enum used in Countly.initMessaging() method which controls what kind of
@@ -120,13 +126,13 @@ public class Countly {
     }
 
     //SDK limit defaults
-    final int maxKeyLengthDefault = 128;
-    final int maxValueSizeDefault = 256;
-    final int maxSegmentationValuesDefault = 100;
-    final int maxBreadcrumbCountDefault = 100;
-    final int maxStackTraceLinesPerThreadDefault = 30;
-    final int maxStackTraceLineLengthDefault = 200;
-    final int maxStackTraceThreadCountDefault = 30;
+    static final int maxKeyLengthDefault = 128;
+    static final int maxValueSizeDefault = 256;
+    static final int maxSegmentationValuesDefault = 100;
+    static final int maxBreadcrumbCountDefault = 100;
+    static final int maxStackTraceLinesPerThreadDefault = 30;
+    static final int maxStackTraceLineLengthDefault = 200;
+    static final int maxStackTraceThreadCountDefault = 50;
 
     // see http://stackoverflow.com/questions/7048198/thread-safe-singletons-in-java
     private static class SingletonHolder {
@@ -135,7 +141,7 @@ public class Countly {
     }
 
     ConnectionQueue connectionQueue_;
-    private final ScheduledExecutorService timerService_;
+    private ScheduledExecutorService timerService_;
     private ScheduledFuture<?> timerFuture = null;
     private int activityCount_;
     boolean disableUpdateSessionRequests_ = false;//todo, move to module after 'setDisableUpdateSessionRequests' is removed
@@ -170,6 +176,8 @@ public class Countly {
     ModuleAttribution moduleAttribution = null;
     ModuleUserProfile moduleUserProfile = null;
     ModuleConfiguration moduleConfiguration = null;
+    ModuleHealthCheck moduleHealthCheck = null;
+    ModuleContent moduleContent = null;
 
     //reference to countly store
     CountlyStore countlyStore;
@@ -194,6 +202,17 @@ public class Countly {
 
     protected CountlyConfig config_ = null;
 
+    // for executor choice of immediate requests
+    boolean useSerialExecutorInternal = false;
+
+    //fields for tracking push token debounce
+    final static long lastRegistrationCallDebounceDuration = 60 * 1000;//60seconds
+    long lastRegistrationCallTs = 0;
+    String lastRegistrationCallID = null;
+    CountlyMessagingProvider lastRegistrationCallProvider = null;
+
+    boolean applicationClassProvided = false;
+
     public static class CountlyFeatureNames {
         public static final String sessions = "sessions";
         public static final String events = "events";
@@ -210,6 +229,8 @@ public class Countly {
         public static final String apm = "apm";
         public static final String feedback = "feedback";
         public static final String remoteConfig = "remote-config";
+        public static final String content = "content";
+        public static final String metrics = "metrics";
         //public static final String accessoryDevices = "accessory-devices";
     }
 
@@ -225,13 +246,8 @@ public class Countly {
      * Creates a new ConnectionQueue and initializes the session timer.
      */
     Countly() {
-        timerService_ = Executors.newSingleThreadScheduledExecutor();
-        staticInit();
-    }
-
-    private void staticInit() {
         connectionQueue_ = new ConnectionQueue();
-        startTimerService(timerService_, timerFuture, TIMER_DELAY_IN_SECONDS);
+        timerService_ = Executors.newSingleThreadScheduledExecutor();
     }
 
     private void startTimerService(ScheduledExecutorService service, ScheduledFuture<?> previousTimer, long timerDelay) {
@@ -244,19 +260,14 @@ public class Countly {
             timerDelay = 1;
         }
 
-        timerFuture = service.scheduleWithFixedDelay(new Runnable() {
-            @Override
-            public void run() {
-                onTimer();
-            }
-        }, timerDelay, timerDelay, TimeUnit.SECONDS);
+        timerFuture = service.scheduleWithFixedDelay(this::onTimer, timerDelay, timerDelay, TimeUnit.SECONDS);
     }
 
     /**
-     * Initializes the Countly SDK. Call from your main Activity's onCreate() method.
      * Must be called before other SDK methods can be used.
      * To initialise the SDK, you must pass a CountlyConfig object that contains
      * all the necessary information for setting up the SDK
+     * Please prefer to use this on Application's onCreate method
      *
      * @param config contains all needed information to init SDK
      */
@@ -299,17 +310,20 @@ public class Countly {
             config.serverURL = config.serverURL.substring(0, config.serverURL.length() - 1);//removing trailing '/' from server url
         }
 
-        if (config.appKey == null || config.appKey.length() == 0) {
+        if (config.appKey == null || config.appKey.isEmpty()) {
             throw new IllegalArgumentException("valid appKey is required, but was provided either 'null' or empty String");
         }
 
         if (config.application == null) {
-            L.i("[Init] Initialising the SDK without providing the application class");
+            L.w("[Init] Initialising the SDK without providing the application class. Some functionality will not work.");
         }
+        applicationClassProvided = config.application != null;
 
-        if (config.deviceID != null && config.deviceID.length() == 0) {
+        if (config.deviceID != null && config.deviceID.isEmpty()) {
             //device ID is provided but it's a empty string
-            throw new IllegalArgumentException("valid deviceID is required, but was provided as empty String");//todo rework into a fallback mode
+            L.w("[Countly] init, Provided device ID is an empty string. It will be ignored. And a new one will be generated by the SDK.");
+            // setting device id as null to trigger SDK device id generation
+            config.setDeviceId(null);
         }
 
         L.d("[Init] SDK initialised with the URL:[" + config.serverURL + "] and the appKey:[" + config.appKey + "]");
@@ -348,71 +362,76 @@ public class Countly {
             config_ = config;
 
             // Have a look at the SDK limit values
-            if (config.maxKeyLength != null) {
-                if (config.maxKeyLength < 1) {
-                    config.maxKeyLength = 1;
+            if (config.sdkInternalLimits.maxKeyLength != null) {
+                if (config.sdkInternalLimits.maxKeyLength < 1) {
+                    config.sdkInternalLimits.maxKeyLength = 1;
                     L.w("[Init] provided 'maxKeyLength' is less than '1'. Setting it to '1'.");
                 }
-                L.i("[Init] provided 'maxKeyLength' override:[" + config.maxKeyLength + "]");
+                L.i("[Init] provided 'maxKeyLength' override:[" + config.sdkInternalLimits.maxKeyLength + "]");
             } else {
-                config.maxKeyLength = maxKeyLengthDefault;
+                config.sdkInternalLimits.maxKeyLength = maxKeyLengthDefault;
             }
 
-            if (config.maxValueSize != null) {
-                if (config.maxValueSize < 1) {
-                    config.maxValueSize = 1;
+            // should be here for sbs and hc
+            useSerialExecutorInternal = config.useSerialExecutor;
+
+            if (config.sdkInternalLimits.maxValueSize != null) {
+                if (config.sdkInternalLimits.maxValueSize < 1) {
+                    config.sdkInternalLimits.maxValueSize = 1;
                     L.w("[Init] provided 'maxValueSize' is less than '1'. Setting it to '1'.");
                 }
-                L.i("[Init] provided 'maxValueSize' override:[" + config.maxValueSize + "]");
+                L.i("[Init] provided 'maxValueSize' override:[" + config.sdkInternalLimits.maxValueSize + "]");
             } else {
-                config.maxValueSize = maxValueSizeDefault;
+                config.sdkInternalLimits.maxValueSize = maxValueSizeDefault;
             }
 
-            if (config.maxSegmentationValues != null) {
-                if (config.maxSegmentationValues < 1) {
-                    config.maxSegmentationValues = 1;
+            if (config.sdkInternalLimits.maxSegmentationValues != null) {
+                if (config.sdkInternalLimits.maxSegmentationValues < 1) {
+                    config.sdkInternalLimits.maxSegmentationValues = 1;
                     L.w("[Init] provided 'maxSegmentationValues' is less than '1'. Setting it to '1'.");
                 }
-                L.i("[Init] provided 'maxSegmentationValues' override:[" + config.maxSegmentationValues + "]");
+                L.i("[Init] provided 'maxSegmentationValues' override:[" + config.sdkInternalLimits.maxSegmentationValues + "]");
             } else {
-                config.maxSegmentationValues = maxSegmentationValuesDefault;
+                config.sdkInternalLimits.maxSegmentationValues = maxSegmentationValuesDefault;
             }
 
-            if (config.maxBreadcrumbCount != null) {
-                if (config.maxBreadcrumbCount < 1) {
-                    config.maxBreadcrumbCount = 1;
+            if (config.sdkInternalLimits.maxBreadcrumbCount != null) {
+                if (config.sdkInternalLimits.maxBreadcrumbCount < 1) {
+                    config.sdkInternalLimits.maxBreadcrumbCount = 1;
                     L.w("[Init] provided 'maxBreadcrumbCount' is less than '1'. Setting it to '1'.");
                 }
-                L.i("[Init] provided 'maxBreadcrumbCount' override:[" + config.maxBreadcrumbCount + "]");
+                L.i("[Init] provided 'maxBreadcrumbCount' override:[" + config.sdkInternalLimits.maxBreadcrumbCount + "]");
             } else {
-                config.maxBreadcrumbCount = maxBreadcrumbCountDefault;
+                config.sdkInternalLimits.maxBreadcrumbCount = maxBreadcrumbCountDefault;
             }
 
-            if (config.maxStackTraceLinesPerThread != null) {
-                if (config.maxStackTraceLinesPerThread < 1) {
-                    config.maxStackTraceLinesPerThread = 1;
+            if (config.sdkInternalLimits.maxStackTraceLinesPerThread != null) {
+                if (config.sdkInternalLimits.maxStackTraceLinesPerThread < 1) {
+                    config.sdkInternalLimits.maxStackTraceLinesPerThread = 1;
                     L.w("[Init] provided 'maxStackTraceLinesPerThread' is less than '1'. Setting it to '1'.");
                 }
-                L.i("[Init] provided 'maxStackTraceLinesPerThread' override:[" + config.maxStackTraceLinesPerThread + "]");
+                L.i("[Init] provided 'maxStackTraceLinesPerThread' override:[" + config.sdkInternalLimits.maxStackTraceLinesPerThread + "]");
             } else {
-                config.maxStackTraceLinesPerThread = maxStackTraceLinesPerThreadDefault;
+                config.sdkInternalLimits.maxStackTraceLinesPerThread = maxStackTraceLinesPerThreadDefault;
             }
 
-            if (config.maxStackTraceLineLength != null) {
-                if (config.maxStackTraceLineLength < 1) {
-                    config.maxStackTraceLineLength = 1;
+            if (config.sdkInternalLimits.maxStackTraceLineLength != null) {
+                if (config.sdkInternalLimits.maxStackTraceLineLength < 1) {
+                    config.sdkInternalLimits.maxStackTraceLineLength = 1;
                     L.w("[Init] provided 'maxStackTraceLineLength' is less than '1'. Setting it to '1'.");
                 }
-                L.i("[Init] provided 'maxStackTraceLineLength' override:[" + config.maxStackTraceLineLength + "]");
+                L.i("[Init] provided 'maxStackTraceLineLength' override:[" + config.sdkInternalLimits.maxStackTraceLineLength + "]");
             } else {
-                config.maxStackTraceLineLength = maxStackTraceLineLengthDefault;
+                config.sdkInternalLimits.maxStackTraceLineLength = maxStackTraceLineLengthDefault;
             }
 
+            long timerDelay = TIMER_DELAY_IN_SECONDS;
             if (config.sessionUpdateTimerDelay != null) {
                 //if we need to change the timer delay, do that first
                 L.d("[Init] Setting custom session update timer delay, [" + config.sessionUpdateTimerDelay + "]");
-                startTimerService(timerService_, timerFuture, config.sessionUpdateTimerDelay);
+                timerDelay = config.sessionUpdateTimerDelay;
             }
+            startTimerService(timerService_, timerFuture, timerDelay);
 
             if (config.explicitStorageModeEnabled) {
                 L.i("[Init] Explicit storage mode is being enabled");
@@ -427,12 +446,22 @@ public class Countly {
                 config.setCountlyStore(countlyStore);
             }
 
+            if (config.pcc != null) {
+                L.i("[Init] Attaching a performance counter collector");
+                countlyStore.pcc = config.pcc;
+            }
+
             if (config.maxRequestQueueSize < 1) {
                 L.e("[Init] provided request queue size is less than 1. Replacing it with 1.");
                 config.maxRequestQueueSize = 1;
             }
             L.d("[Init] request queue size set to [" + config.maxRequestQueueSize + "]");
             countlyStore.setLimits(config.maxRequestQueueSize);
+
+            if (config.disableGradualRequestCleaner) {
+                L.d("[Init] Disabling gradual request queue cleaning. Overflow will be removed in one pass.");
+                countlyStore.setDisableGradualRequestCleaner(true);
+            }
 
             if (config.storageProvider == null) {
                 // outside of tests this should be null
@@ -476,6 +505,18 @@ public class Countly {
                     @Override public ImmediateRequestI CreateImmediateRequestMaker() {
                         return (new ImmediateRequestMaker());
                     }
+
+                    @Override public ImmediateRequestI CreatePreflightRequestMaker() {
+                        return (new PreflightRequestMaker());
+                    }
+                };
+            }
+
+            if (config.lifecycleObserver == null) {
+                config.lifecycleObserver = new LifecycleObserver() {
+                    @Override public boolean LifeCycleAtleastStarted() {
+                        return lifecycleStateAtLeastStartedInternal();
+                    }
                 };
             }
 
@@ -486,6 +527,14 @@ public class Countly {
 
             if (config.tamperingProtectionSalt != null) {
                 L.d("[Init] Parameter tampering protection salt set");
+            }
+
+            if (config.dropAgeHours < 0) {
+                config.dropAgeHours = 0;
+                L.d("[Init] Drop older requests threshold can not be negative. No threshold will be set.");
+            }
+            if (config.dropAgeHours > 0) {
+                L.d("[Init] Drop older requests threshold set to:[" + config.dropAgeHours + "] hours");
             }
 
             if (connectionQueue_ == null) {
@@ -508,7 +557,7 @@ public class Countly {
                 Map<String, Object> migrationParams = new HashMap<>();
                 migrationParams.put(MigrationHelper.key_from_0_to_1_custom_id_set, config.deviceID != null);
 
-                MigrationHelper mHelper = new MigrationHelper(config.storageProvider, L);
+                MigrationHelper mHelper = new MigrationHelper(config.storageProvider, L, context_);
                 mHelper.doWork(migrationParams);
             } catch (Exception ex) {
                 L.e("[Init] SDK failed while performing data migration. SDK is not capable to initialize.");
@@ -516,6 +565,7 @@ public class Countly {
             }
 
             //initialise modules
+            moduleHealthCheck = new ModuleHealthCheck(this, config);
             moduleConfiguration = new ModuleConfiguration(this, config);
             moduleRequestQueue = new ModuleRequestQueue(this, config);
             moduleConsent = new ModuleConsent(this, config);
@@ -531,6 +581,7 @@ public class Countly {
             moduleLocation = new ModuleLocation(this, config);
             moduleFeedback = new ModuleFeedback(this, config);
             moduleAttribution = new ModuleAttribution(this, config);
+            moduleContent = new ModuleContent(this, config);
 
             modules.clear();
             modules.add(moduleConfiguration);
@@ -548,6 +599,9 @@ public class Countly {
             modules.add(moduleLocation);
             modules.add(moduleFeedback);
             modules.add(moduleAttribution);
+            modules.add(moduleContent);
+
+            modules.add(moduleHealthCheck);//set this at the end to detect any health issues with other modules before sending the report
 
             if (config.testModuleListener != null) {
                 modules.add(config.testModuleListener);
@@ -556,6 +610,7 @@ public class Countly {
             //add missing providers
             moduleConfiguration.consentProvider = config.consentProvider;
             moduleRequestQueue.consentProvider = config.consentProvider;
+            moduleHealthCheck.consentProvider = config.consentProvider;
             moduleRequestQueue.deviceIdProvider = config.deviceIdProvider;
             moduleConsent.eventProvider = config.eventProvider;
             moduleConsent.deviceIdProvider = config.deviceIdProvider;
@@ -565,6 +620,7 @@ public class Countly {
 
             baseInfoProvider = config.baseInfoProvider;
             requestQueueProvider = config.requestQueueProvider;
+            L.setHealthChecker(config.healthTracker);
 
             L.i("[Init] Finished initialising modules");
 
@@ -582,7 +638,11 @@ public class Countly {
 
             if (config.tamperingProtectionSalt != null) {
                 L.d("[Init] Enabling tamper protection");
-                ConnectionProcessor.salt = config.tamperingProtectionSalt;
+            }
+
+            if (config.dropAgeHours > 0) {
+                L.d("[Init] Enabling drop older request threshold");
+                countlyStore.setRequestAgeLimit(config.dropAgeHours);
             }
 
             if (config.pushIntentAddMetadata) {
@@ -613,10 +673,12 @@ public class Countly {
 
             //initialize networking queues
             connectionQueue_.L = L;
+            connectionQueue_.healthTracker = config.healthTracker;
             connectionQueue_.configProvider = config.configProvider;
             connectionQueue_.consentProvider = moduleConsent;
             connectionQueue_.moduleRequestQueue = moduleRequestQueue;
             connectionQueue_.deviceInfo = config.deviceInfo;
+            connectionQueue_.pcc = config.pcc;
             connectionQueue_.setStorageProvider(config.storageProvider);
             connectionQueue_.setupSSLContext();
             connectionQueue_.setBaseInfoProvider(config.baseInfoProvider);
@@ -636,22 +698,30 @@ public class Countly {
                 @Override public boolean ifShouldIgnoreCrawlers() {
                     return requestQueue().ifShouldIgnoreCrawlers();
                 }
+
+                @Override public int getRequestDropAgeHours() {
+                    return config.dropAgeHours;
+                }
+
+                @Override public String getRequestSalt() {
+                    return config.tamperingProtectionSalt;
+                }
             };
 
             sdkIsInitialised = true;
             //AFTER THIS POINT THE SDK IS COUNTED AS INITIALISED
-
             //set global application listeners
             if (config.application != null) {
+                L.d("[Countly] Calling registerActivityLifecycleCallbacks");
                 config.application.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
                     @Override
                     public void onActivityCreated(Activity activity, Bundle bundle) {
                         if (L.logEnabled()) {
                             L.d("[Countly] onActivityCreated, " + activity.getClass().getSimpleName());
                         }
-                        for (ModuleBase module : modules) {
-                            module.callbackOnActivityCreated(activity);
-                        }
+                        //for (ModuleBase module : modules) {
+                        //    module.callbackOnActivityCreated(activity);
+                        //}
                     }
 
                     @Override
@@ -659,9 +729,10 @@ public class Countly {
                         if (L.logEnabled()) {
                             L.d("[Countly] onActivityStarted, " + activity.getClass().getSimpleName());
                         }
-                        for (ModuleBase module : modules) {
-                            module.callbackOnActivityStarted(activity);
-                        }
+                        onStartInternal(activity);
+                        //for (ModuleBase module : modules) {
+                        //    module.callbackOnActivityStarted(activity);
+                        //}
                     }
 
                     @Override
@@ -669,6 +740,7 @@ public class Countly {
                         if (L.logEnabled()) {
                             L.d("[Countly] onActivityResumed, " + activity.getClass().getSimpleName());
                         }
+                        //for star rating
                         for (ModuleBase module : modules) {
                             module.callbackOnActivityResumed(activity);
                         }
@@ -679,9 +751,9 @@ public class Countly {
                         if (L.logEnabled()) {
                             L.d("[Countly] onActivityPaused, " + activity.getClass().getSimpleName());
                         }
-                        for (ModuleBase module : modules) {
-                            module.callbackOnActivityPaused(activity);
-                        }
+                        //for (ModuleBase module : modules) {
+                        //    module.callbackOnActivityPaused(activity);
+                        //}
                     }
 
                     @Override
@@ -689,6 +761,8 @@ public class Countly {
                         if (L.logEnabled()) {
                             L.d("[Countly] onActivityStopped, " + activity.getClass().getSimpleName());
                         }
+                        onStopInternal();
+                        //for APM
                         for (ModuleBase module : modules) {
                             module.callbackOnActivityStopped(activity);
                         }
@@ -699,9 +773,9 @@ public class Countly {
                         if (L.logEnabled()) {
                             L.d("[Countly] onActivitySaveInstanceState, " + activity.getClass().getSimpleName());
                         }
-                        for (ModuleBase module : modules) {
-                            module.callbackOnActivitySaveInstanceState(activity);
-                        }
+                        //for (ModuleBase module : modules) {
+                        //    module.callbackOnActivitySaveInstanceState(activity);
+                        //}
                     }
 
                     @Override
@@ -709,24 +783,32 @@ public class Countly {
                         if (L.logEnabled()) {
                             L.d("[Countly] onActivityDestroyed, " + activity.getClass().getSimpleName());
                         }
-                        for (ModuleBase module : modules) {
-                            module.callbackOnActivityDestroyed(activity);
-                        }
+                        //for (ModuleBase module : modules) {
+                        //    module.callbackOnActivityDestroyed(activity);
+                        //}
                     }
                 });
-/*
+
                 config.application.registerComponentCallbacks(new ComponentCallbacks() {
                     @Override
                     public void onConfigurationChanged(Configuration configuration) {
-
+                        L.d("[Countly] ComponentCallbacks, onConfigurationChanged");
+                        onConfigurationChangedInternal(configuration);
                     }
 
                     @Override
                     public void onLowMemory() {
-
+                        L.d("[Countly] ComponentCallbacks, onLowMemory");
                     }
                 });
- */
+            } else {
+                L.d("[Countly] Global activity listeners not registred due to no Application class");
+            }
+
+            if (config_.lifecycleObserver.LifeCycleAtleastStarted()) {
+                L.d("[Countly] SDK detects that the app is in the foreground. Increasing the activity counter and setting the foreground state.");
+                activityCount_++;
+                config.deviceInfo.inForeground();
             }
 
             L.i("[Init] About to call module 'initFinished'");
@@ -757,10 +839,87 @@ public class Countly {
         return sdkIsInitialised;
     }
 
+    boolean lifecycleStateAtLeastStartedInternal() {
+        return ProcessLifecycleOwner.get().getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.STARTED);
+    }
+
+    private void stopTimer() {
+        L.i("[Countly] stopTimer, Stopping global timer");
+        if (timerService_ != null) {
+            try {
+                timerService_.shutdown();
+                if (!timerService_.awaitTermination(1, TimeUnit.SECONDS)) {
+                    timerService_.shutdownNow();
+                    if (!timerService_.awaitTermination(1, TimeUnit.SECONDS)) {
+                        L.e("[Countly] stopTimer, Global timer must be locked");
+                    }
+                }
+            } catch (Throwable t) {
+                L.e("[Countly] stopTimer, Error while stopping global timer " + t);
+            }
+        }
+    }
+
+    void onSdkConfigurationChanged(@NonNull CountlyConfig config) {
+        L.i("[Countly] onSdkConfigurationChanged");
+
+        if (config_ == null) {
+            L.e("[Countly] onSdkConfigurationChanged, config is null");
+            return;
+        }
+
+        setLoggingEnabled(config.loggingEnabled);
+
+        long timerDelay = TIMER_DELAY_IN_SECONDS;
+        if (config.sessionUpdateTimerDelay != null) {
+            timerDelay = config.sessionUpdateTimerDelay;
+        }
+
+        startTimerService(timerService_, timerFuture, timerDelay);
+
+        config.maxRequestQueueSize = Math.max(config.maxRequestQueueSize, 1);
+        countlyStore.setLimits(config.maxRequestQueueSize);
+
+        config.dropAgeHours = Math.max(config.dropAgeHours, 0);
+        if (config.dropAgeHours > 0) {
+            countlyStore.setRequestAgeLimit(config.dropAgeHours);
+        }
+
+        config.eventQueueSizeThreshold = Math.max(config.eventQueueSizeThreshold, 1);
+        EVENT_QUEUE_SIZE_THRESHOLD = config.eventQueueSizeThreshold;
+
+        // Have a look at the SDK limit values
+        if (config.sdkInternalLimits.maxKeyLength != null) {
+            config.sdkInternalLimits.maxKeyLength = Math.max(config.sdkInternalLimits.maxKeyLength, 1);
+        }
+
+        if (config.sdkInternalLimits.maxValueSize != null) {
+            config.sdkInternalLimits.maxValueSize = Math.max(config.sdkInternalLimits.maxValueSize, 1);
+        }
+
+        if (config.sdkInternalLimits.maxSegmentationValues != null) {
+            config.sdkInternalLimits.maxSegmentationValues = Math.max(config.sdkInternalLimits.maxSegmentationValues, 1);
+        }
+
+        if (config.sdkInternalLimits.maxBreadcrumbCount != null) {
+            config.sdkInternalLimits.maxBreadcrumbCount = Math.max(config.sdkInternalLimits.maxBreadcrumbCount, 1);
+        }
+
+        if (config.sdkInternalLimits.maxStackTraceLinesPerThread != null) {
+            config.sdkInternalLimits.maxStackTraceLinesPerThread = Math.max(config.sdkInternalLimits.maxStackTraceLinesPerThread, 1);
+        }
+        if (config.sdkInternalLimits.maxStackTraceLineLength != null) {
+            config.sdkInternalLimits.maxStackTraceLineLength = Math.max(config.sdkInternalLimits.maxStackTraceLineLength, 1);
+        }
+
+        for (ModuleBase module : modules) {
+            module.onSdkConfigurationChanged(config);
+        }
+    }
+
     /**
-     * Immediately disables session &amp; event tracking and clears any stored session &amp; event data.
-     * This API is useful if your app has a tracking opt-out switch, and you want to immediately
-     * disable tracking when a user opts out.
+     * Immediately disables session and event tracking and clears any stored session and event data.
+     * Testing Purposes Only!
      *
      * This will destroy all stored data
      */
@@ -768,6 +927,7 @@ public class Countly {
         L.i("Halting Countly!");
         sdkIsInitialised = false;
         L.SetListener(null);
+        stopTimer();
 
         if (connectionQueue_ != null) {
             if (countlyStore != null) {
@@ -797,18 +957,87 @@ public class Countly {
         moduleFeedback = null;
         moduleRequestQueue = null;
         moduleConfiguration = null;
+        moduleHealthCheck = null;
+        moduleContent = null;
+
+        // Reset configuration values that may have been changed during runtime
+        EVENT_QUEUE_SIZE_THRESHOLD = 100;
 
         COUNTLY_SDK_VERSION_STRING = DEFAULT_COUNTLY_SDK_VERSION_STRING;
         COUNTLY_SDK_NAME = DEFAULT_COUNTLY_SDK_NAME;
 
-        staticInit();
+        connectionQueue_ = new ConnectionQueue();
+        timerService_ = Executors.newSingleThreadScheduledExecutor();
     }
 
-    synchronized void notifyDeviceIdChange() {
+    synchronized void notifyDeviceIdChange(boolean withoutMerge) {
         L.d("Notifying modules that device ID changed");
 
         for (ModuleBase module : modules) {
-            module.deviceIdChanged();
+            module.deviceIdChanged(withoutMerge);
+        }
+    }
+
+    void onStartInternal(Activity activity) {
+        if (L.logEnabled()) {
+            String activityName = "NULL ACTIVITY PROVIDED";
+            if (activity != null) {
+                activityName = activity.getClass().getSimpleName();
+            }
+            L.d("Countly onStartInternal called, name:[" + activityName + "], [" + activityCount_ + "] -> [" + (activityCount_ + 1) + "] activities now open");
+        }
+
+        ++activityCount_;
+        if (activityCount_ == 1) {
+            // start the timer in the first activity
+            if (moduleConfiguration != null) {
+                moduleConfiguration.fetchIfTimeIsUpForFetchingServerConfig();
+            }
+            //if we open the first activity
+            //and we are not using manual session control,
+            //begin a session
+            if (moduleSessions != null && !moduleSessions.manualSessionControlEnabled) {
+                moduleSessions.beginSessionInternal();
+            }
+        }
+
+        config_.deviceInfo.inForeground();
+
+        for (ModuleBase module : modules) {
+            module.onActivityStarted(activity, activityCount_);
+        }
+
+        calledAtLeastOnceOnStart = true;
+    }
+
+    void onStopInternal() {
+        L.d("Countly onStopInternal called, [" + activityCount_ + "] -> [" + (activityCount_ - 1) + "] activities now open");
+
+        if (activityCount_ == 0) {
+            L.e("must call onStart before onStop");
+            return;
+        }
+
+        --activityCount_;
+        if (activityCount_ == 0 && moduleSessions != null && !moduleSessions.manualSessionControlEnabled) {
+            // if we don't use manual session control
+            // Called when final Activity is stopped.
+            // Sends an end session event to the server, also sends any unsent custom events.
+            moduleSessions.endSessionInternal();
+        }
+
+        config_.deviceInfo.inBackground();
+
+        for (ModuleBase module : modules) {
+            module.onActivityStopped(activityCount_);
+        }
+    }
+
+    public synchronized void onConfigurationChangedInternal(Configuration newConfig) {
+        L.i("Calling [onConfigurationChangedInternal]");
+
+        for (ModuleBase module : modules) {
+            module.onConfigurationChanged(newConfig);
         }
     }
 
@@ -819,35 +1048,17 @@ public class Countly {
      * session tracking.
      */
     public synchronized void onStart(Activity activity) {
-        if (L.logEnabled()) {
-            String activityName = "NULL ACTIVITY PROVIDED";
-            if (activity != null) {
-                activityName = activity.getClass().getSimpleName();
-            }
-            L.d("Countly onStart called, name:[" + activityName + "], [" + activityCount_ + "] -> [" + (activityCount_ + 1) + "] activities now open");
-        }
-
         if (!isInitialized()) {
             L.e("init must be called before onStart");
             return;
         }
 
-        ++activityCount_;
-        if (activityCount_ == 1 && !moduleSessions.manualSessionControlEnabled) {
-            //if we open the first activity
-            //and we are not using manual session control,
-            //begin a session
-
-            moduleSessions.beginSessionInternal();
+        if (applicationClassProvided) {
+            L.w("Manual calls to 'onStart' will be ignored since the application class ir provided. SDK will handle these callbacks automatically");
+            return;
         }
 
-        config_.deviceInfo.inForeground();
-
-        for (ModuleBase module : modules) {
-            module.onActivityStarted(activity);
-        }
-
-        calledAtLeastOnceOnStart = true;
+        onStartInternal(activity);
     }
 
     /**
@@ -858,42 +1069,31 @@ public class Countly {
      * unbalanced calls to onStart/onStop are detected
      */
     public synchronized void onStop() {
-        L.d("Countly onStop called, [" + activityCount_ + "] -> [" + (activityCount_ - 1) + "] activities now open");
-
         if (!isInitialized()) {
             L.e("init must be called before onStop");
             return;
         }
-        if (activityCount_ == 0) {
-            L.e("must call onStart before onStop");
+
+        if (applicationClassProvided) {
+            L.w("Manual calls to 'onStart' will be ignored since the application class ir provided. SDK will handle these callbacks automatically");
             return;
         }
 
-        --activityCount_;
-        if (activityCount_ == 0 && !moduleSessions.manualSessionControlEnabled) {
-            // if we don't use manual session control
-            // Called when final Activity is stopped.
-            // Sends an end session event to the server, also sends any unsent custom events.
-            moduleSessions.endSessionInternal(null);
-        }
-
-        config_.deviceInfo.inBackground();
-
-        for (ModuleBase module : modules) {
-            module.onActivityStopped(activityCount_);
-        }
+        onStopInternal();
     }
 
     public synchronized void onConfigurationChanged(Configuration newConfig) {
-        L.d("Calling [onConfigurationChanged]");
         if (!isInitialized()) {
             L.e("init must be called before onConfigurationChanged");
             return;
         }
 
-        for (ModuleBase module : modules) {
-            module.onConfigurationChanged(newConfig);
+        if (applicationClassProvided) {
+            L.w("Manual calls to 'onConfigurationChanged' will be ignored since the application class ir provided. SDK will handle these callbacks automatically");
+            return;
         }
+
+        onConfigurationChangedInternal(newConfig);
     }
 
     /**
@@ -904,15 +1104,22 @@ public class Countly {
         L.v("[onTimer] Calling heartbeat, Activity count:[" + activityCount_ + "]");
 
         if (isInitialized()) {
-            final boolean hasActiveSession = activityCount_ > 0;
-            if (hasActiveSession) {
-                if (!moduleSessions.manualSessionControlEnabled) {
-                    moduleSessions.updateSessionInternal();
-                }
+            final boolean appIsInForeground = activityCount_ > 0;
+            if (appIsInForeground && !moduleSessions.manualSessionControlEnabled) {
+                //if we have automatic session control and we are in the foreground, record an update
+                moduleSessions.updateSessionInternal();
+            } else if (moduleSessions.manualSessionControlEnabled && moduleSessions.manualSessionControlHybridModeEnabled && moduleSessions.sessionIsRunning()) {
+                // if we are in manual session control mode with hybrid sessions enabled (SDK takes care of update requests) and there is a session running,
+                // let's create the update request
+                moduleSessions.updateSessionInternal();
             }
 
             //on every timer tick we collect all events and attempt to send requests
             moduleRequestQueue.sendEventsIfNeeded(true);
+
+            //on every timer tick we save the user profile if it was changed
+            moduleUserProfile.saveInternal();
+
             requestQueueProvider.tick();
         }
     }
@@ -920,18 +1127,83 @@ public class Countly {
     /**
      * DON'T USE THIS!!!!
      */
-    public void onRegistrationId(String registrationId, CountlyMessagingMode mode, CountlyMessagingProvider provider) {
+    public void onRegistrationId(String registrationId, CountlyMessagingProvider provider) {
         //if this call is done by CountlyPush, it is assumed that the SDK is already initialised
         if (!config_.consentProvider.getConsent(CountlyFeatureNames.push)) {
             return;
         }
 
-        connectionQueue_.tokenSession(registrationId, mode, provider);
+        if (!isInitialized()) {
+            L.w("[onRegistrationId] Calling this before the SDK is initialized.");
+        }
+
+        //debouncing the call
+
+        long currentTs = UtilsTime.currentTimestampMs();
+        long timeDelta = currentTs - lastRegistrationCallTs;
+
+        if (lastRegistrationCallID != null && lastRegistrationCallID.equals(registrationId) &&
+            lastRegistrationCallProvider != null && lastRegistrationCallProvider == provider &&
+            timeDelta < lastRegistrationCallDebounceDuration) {
+            // if the values match and we are trying to resend them withing the debounce duration, ignore them
+            L.w("[onRegistrationId] Calling this with the same values within the debounce interval. elapsedT:[" + timeDelta + "] ms");
+            return;
+        }
+
+        lastRegistrationCallTs = currentTs;
+        lastRegistrationCallID = registrationId;
+        lastRegistrationCallProvider = provider;
+
+        connectionQueue_.tokenSession(registrationId, provider);
     }
 
-    void setLoggingEnabled(final boolean enableLogging) {
+    public void setLoggingEnabled(final boolean enableLogging) {
         enableLogging_ = enableLogging;
         L.d("Enabling logging");
+    }
+
+    /**
+     * To add new header key/value pairs or override existing ones.
+     * A null or empty map is ignored. Null or empty keys, as well as null values, are ignored.
+     * Subsequent requests (including those created after overriding) will contain the updated header set.
+     *
+     * @param customHeaderValues map of header key/value pairs to add/override
+     * @return Returns the same Countly instance for convenient chaining
+     */
+    /* package */
+    synchronized void addCustomNetworkRequestHeaders(Map<String, String> customHeaderValues) {
+        if (!isInitialized()) {
+            L.e("[addCustomNetworkRequestHeaders] SDK must be initialised before calling this method");
+            return;
+        }
+
+        if (customHeaderValues == null || customHeaderValues.isEmpty()) {
+            L.d("[addCustomNetworkRequestHeaders] Provided map was null or empty, ignoring");
+            return;
+        }
+
+        if (requestHeaderCustomValues == null) {
+            requestHeaderCustomValues = new HashMap<>();
+        }
+
+        int added = 0;
+        int overridden = 0;
+        for (Map.Entry<String, String> entry : customHeaderValues.entrySet()) {
+            String k = entry.getKey();
+            String v = entry.getValue();
+            if (k == null || k.isEmpty() || v == null) {
+                continue; // skip invalid entries
+            }
+            if (requestHeaderCustomValues.containsKey(k)) {
+                overridden++;
+            } else {
+                added++;
+            }
+            requestHeaderCustomValues.put(k, v);
+        }
+
+        connectionQueue_.setRequestHeaderCustomValues(requestHeaderCustomValues);
+        L.i("[addCustomNetworkRequestHeaders] Added:" + added + " Overridden:" + overridden + " TotalNow:" + requestHeaderCustomValues.size());
     }
 
     /**
@@ -947,6 +1219,7 @@ public class Countly {
      * Returns if the countly sdk onStart function has been called at least once
      *
      * @return true - yes, it has, false - no it has not
+     * @deprecated This will be removed
      */
     public boolean hasBeenCalledOnStart() {
         return calledAtLeastOnceOnStart;
@@ -1076,6 +1349,21 @@ public class Countly {
         }
 
         return moduleUserProfile.userProfileInterface;
+    }
+
+    /**
+     * Content feature interface
+     *
+     * @return content module
+     * @apiNote This is an EXPERIMENTAL feature, and it can have breaking changes
+     */
+    public ModuleContent.Content contents() {
+        if (!isInitialized()) {
+            L.e("Countly.sharedInstance().init must be called before accessing content");
+            return null;
+        }
+
+        return moduleContent.contentInterface;
     }
 
     public static void applicationOnCreate() {

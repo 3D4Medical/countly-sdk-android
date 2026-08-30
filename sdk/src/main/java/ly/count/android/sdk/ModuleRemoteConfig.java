@@ -7,6 +7,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import ly.count.android.sdk.internal.RemoteConfigHelper;
 import ly.count.android.sdk.internal.RemoteConfigValueStore;
 import org.json.JSONException;
@@ -18,14 +20,20 @@ public class ModuleRemoteConfig extends ModuleBase {
     ImmediateRequestGenerator iRGenerator;
     boolean updateRemoteConfigAfterIdChange = false;
     Map<String, String[]> variantContainer = new HashMap<>(); // Stores the fetched A/B test variants
+    Map<String, ExperimentInformation> experimentContainer = new HashMap<>(); // Stores the fetched A/B test information (includes exp ID, description etc.)
     RemoteConfig remoteConfigInterface = null;
+    // dedicated lock for remote config
+    private final Object remoteConfigLock = new Object();
 
     //if set to true, it will automatically download remote configs on module startup
     boolean automaticDownloadTriggersEnabled;
 
+    // if set to true we should add 'oi=1' to our RC download call
+    boolean autoEnrollEnabled;
+
     boolean remoteConfigValuesShouldBeCached = false;
 
-    List<RCDownloadCallback> downloadCallbacks = new ArrayList<>(2);
+    List<RCDownloadCallback> downloadCallbacks = new CopyOnWriteArrayList<>();
 
     public final static String variantObjectNameKey = "name";
 
@@ -39,9 +47,10 @@ public class ModuleRemoteConfig extends ModuleBase {
         metricOverride = config.metricOverride;
         iRGenerator = config.immediateRequestGenerator;
 
-        L.d("[ModuleRemoteConfig] Setting if remote config Automatic triggers enabled, " + config.enableRemoteConfigAutomaticDownloadTriggers + ", caching enabled: " + config.enableRemoteConfigValueCaching);
+        L.d("[ModuleRemoteConfig] Setting if remote config Automatic triggers enabled, " + config.enableRemoteConfigAutomaticDownloadTriggers + ", caching enabled: " + config.enableRemoteConfigValueCaching + ", auto enroll enabled: " + config.enableAutoEnrollFlag);
         automaticDownloadTriggersEnabled = config.enableRemoteConfigAutomaticDownloadTriggers;
         remoteConfigValuesShouldBeCached = config.enableRemoteConfigValueCaching;
+        autoEnrollEnabled = config.enableAutoEnrollFlag;
 
         downloadCallbacks.addAll(config.remoteConfigGlobalCallbackList);
 
@@ -82,13 +91,13 @@ public class ModuleRemoteConfig extends ModuleBase {
             }
 
             //prepare metrics and request data
-            String preparedMetrics = deviceInfo.getMetrics(_cly.context_, deviceInfo, metricOverride);
+            String preparedMetrics = deviceInfo.getMetrics(_cly.context_, metricOverride, L);
             String requestData;
 
             if (useLegacyAPI) {
                 requestData = requestQueueProvider.prepareRemoteConfigRequestLegacy(preparedKeys[0], preparedKeys[1], preparedMetrics);
             } else {
-                requestData = requestQueueProvider.prepareRemoteConfigRequest(preparedKeys[0], preparedKeys[1], preparedMetrics);
+                requestData = requestQueueProvider.prepareRemoteConfigRequest(preparedKeys[0], preparedKeys[1], preparedMetrics, autoEnrollEnabled);
             }
             L.d("[ModuleRemoteConfig] RemoteConfig requestData:[" + requestData + "]");
 
@@ -134,28 +143,7 @@ public class ModuleRemoteConfig extends ModuleBase {
             return;
         }
 
-        String requestData = requestQueueProvider.prepareEnrollmentParameters(keys);
-        L.d("[ModuleRemoteConfig] Enrollment requestData:[" + requestData + "]");
-
-        ConnectionProcessor cp = requestQueueProvider.createConnectionProcessor();
-        final boolean networkingIsEnabled = cp.configProvider_.getNetworkingEnabled();
-
-        iRGenerator.CreateImmediateRequestMaker().doWork(requestData, "/o/sdk", cp, false, networkingIsEnabled, checkResponse -> {
-            L.d("[ModuleRemoteConfig] Processing received response, received response is null:[" + (checkResponse == null) + "]");
-            if (checkResponse == null) {
-                return;
-            }
-
-            try {
-                if (checkResponse.has("result")) {
-                    L.d("[ModuleRemoteConfig] Assuming that user was enrolled user for the A/B test");
-                } else {
-                    L.w("[ModuleRemoteConfig] Encountered a network error while enrolling the user for the A/B test.");
-                }
-            } catch (Exception ex) {
-                L.e("[ModuleRemoteConfig] Encountered an internal error while trying to enroll the user for A/B test. " + ex.toString());
-            }
-        }, L);
+        requestQueueProvider.enrollToKeys(keys);
     }
 
     /**
@@ -171,38 +159,19 @@ public class ModuleRemoteConfig extends ModuleBase {
             return;
         }
 
-        String requestData = requestQueueProvider.prepareRemovalParameters(keys);
-        L.d("[ModuleRemoteConfig] Removal requestData:[" + requestData + "]");
-
-        ConnectionProcessor cp = requestQueueProvider.createConnectionProcessor();
-        final boolean networkingIsEnabled = cp.configProvider_.getNetworkingEnabled();
-
-        iRGenerator.CreateImmediateRequestMaker().doWork(requestData, "/i", cp, false, networkingIsEnabled, checkResponse -> {
-            L.d("[ModuleRemoteConfig] Processing received response, received response is null:[" + (checkResponse == null) + "]");
-            if (checkResponse == null) {
-                return;
-            }
-
-            try {
-                if (checkResponse.has("result") && checkResponse.getString("result").equals("Success")) {
-                    L.d("[ModuleRemoteConfig]  Removed user from the A/B test");
-                } else {
-                    L.d("[ModuleRemoteConfig]  Encountered a network error while removing the user from A/B testing.");
-                }
-            } catch (Exception ex) {
-                L.e("[ModuleRemoteConfig] Encountered an internal error while trying to remove user from A/B testing. " + ex.toString());
-            }
-        }, L);
+        requestQueueProvider.exitForKeys(keys);
     }
 
     /**
      * Internal call for fetching all variants of A/B test experiments
+     * There are 2 endpoints that can be used:
      *
      * @param callback called after the fetch is done
+     * @param shouldFetchExperimentInfo if true this call would fetch experiment information including the variants
      */
-    void testingFetchVariantInformationInternal(@NonNull final RCVariantCallback callback) {
+    void testingFetchVariantInformationInternal(@NonNull final RCVariantCallback callback, final boolean shouldFetchExperimentInfo) {
         try {
-            L.d("[ModuleRemoteConfig] Fetching all A/B test variants");
+            L.d("[ModuleRemoteConfig] Fetching all A/B test variants/info");
 
             if (deviceIdProvider.isTemporaryIdEnabled() || requestQueueProvider.queueContainsTemporaryIdItems() || deviceIdProvider.getDeviceId() == null) {
                 L.d("[ModuleRemoteConfig] Fetching all A/B test variants was aborted, temporary device ID mode is set or device ID is null.");
@@ -211,27 +180,31 @@ public class ModuleRemoteConfig extends ModuleBase {
             }
 
             // prepare request data
-            String requestData = requestQueueProvider.prepareFetchAllVariants();
+            String requestData = shouldFetchExperimentInfo ? requestQueueProvider.prepareFetchAllExperiments() : requestQueueProvider.prepareFetchAllVariants();
 
-            L.d("[ModuleRemoteConfig] Fetching all A/B test variants requestData:[" + requestData + "]");
+            L.d("[ModuleRemoteConfig] Fetching all A/B test variants/info requestData:[" + requestData + "]");
 
             ConnectionProcessor cp = requestQueueProvider.createConnectionProcessor();
             final boolean networkingIsEnabled = cp.configProvider_.getNetworkingEnabled();
 
             iRGenerator.CreateImmediateRequestMaker().doWork(requestData, "/o/sdk", cp, false, networkingIsEnabled, checkResponse -> {
-                L.d("[ModuleRemoteConfig] Processing Fetching all A/B test variants received response, received response is null:[" + (checkResponse == null) + "]");
+                L.d("[ModuleRemoteConfig] Processing Fetching all A/B test variants/info received response, received response is null:[" + (checkResponse == null) + "]");
                 if (checkResponse == null) {
                     callback.callback(RequestResult.NetworkIssue, "Encountered problem while trying to reach the server, possibly no internet connection");
                     return;
                 }
 
-                variantContainer = RemoteConfigHelper.convertVariantsJsonToMap(checkResponse, L);
+                if (shouldFetchExperimentInfo) {
+                    experimentContainer = RemoteConfigHelper.convertExperimentInfoJsonToMap(checkResponse, L);
+                } else {
+                    variantContainer = RemoteConfigHelper.convertVariantsJsonToMap(checkResponse, L);
+                }
 
                 callback.callback(RequestResult.Success, null);
             }, L);
         } catch (Exception ex) {
-            L.e("[ModuleRemoteConfig] Encountered internal error while trying to fetch all A/B test variants. " + ex.toString());
-            callback.callback(RequestResult.Error, "Encountered internal error while trying to fetch all A/B test variants.");
+            L.e("[ModuleRemoteConfig] Encountered internal error while trying to fetch all A/B test variants/info. " + ex.toString());
+            callback.callback(RequestResult.Error, "Encountered internal error while trying to fetch all A/B test variants/info.");
         }
     }
 
@@ -295,16 +268,13 @@ public class ModuleRemoteConfig extends ModuleBase {
      */
     void mergeCheckResponseIntoCurrentValues(boolean clearOldValues, @NonNull Map<String, RCData> newRC) {
         //todo iterate over all response values and print a summary of the returned keys + ideally a summary of their payload.
-
-        //merge the new values into the current ones
-        RemoteConfigValueStore rcvs = loadConfig();
-        rcvs.mergeValues(newRC, clearOldValues);
-
-        L.d("[ModuleRemoteConfig] Finished remote config processing, starting saving");
-
-        saveConfig(rcvs);
-
-        L.d("[ModuleRemoteConfig] Finished remote config saving");
+        synchronized (remoteConfigLock) {
+            RemoteConfigValueStore rcvs = loadConfig();
+            rcvs.mergeValues(newRC, clearOldValues);
+            L.d("[ModuleRemoteConfig] Finished remote config processing, starting saving");
+            saveConfig(rcvs);
+            L.d("[ModuleRemoteConfig] Finished remote config saving");
+        }
     }
 
     /**
@@ -364,26 +334,32 @@ public class ModuleRemoteConfig extends ModuleBase {
     }
 
     void clearValueStoreInternal() {
-        storageProvider.setRemoteConfigValues("");
+        synchronized (remoteConfigLock) {
+            storageProvider.setRemoteConfigValues("");
+        }
     }
 
     @NonNull Map<String, Object> getAllRemoteConfigValuesInternalLegacy() {
-        try {
-            RemoteConfigValueStore rcvs = loadConfig();
-            return rcvs.getAllValuesLegacy();
-        } catch (Exception ex) {
-            Countly.sharedInstance().L.e("[ModuleRemoteConfig] getAllRemoteConfigValuesInternal, Call failed:[" + ex.toString() + "]");
-            return new HashMap<>();
+        synchronized (remoteConfigLock) {
+            try {
+                RemoteConfigValueStore rcvs = loadConfig();
+                return rcvs.getAllValuesLegacy();
+            } catch (Exception ex) {
+                Countly.sharedInstance().L.e("[ModuleRemoteConfig] getAllRemoteConfigValuesInternal, Call failed:[" + ex.toString() + "]");
+                return new HashMap<>();
+            }
         }
     }
 
     @NonNull Map<String, RCData> getAllRemoteConfigValuesInternal() {
-        try {
-            RemoteConfigValueStore rcvs = loadConfig();
-            return rcvs.getAllValues();
-        } catch (Exception ex) {
-            Countly.sharedInstance().L.e("[ModuleRemoteConfig] getAllRemoteConfigValuesInternal, Call failed:[" + ex.toString() + "]");
-            return new HashMap<>();
+        synchronized (remoteConfigLock) {
+            try {
+                RemoteConfigValueStore rcvs = loadConfig();
+                return rcvs.getAllValues();
+            } catch (Exception ex) {
+                Countly.sharedInstance().L.e("[ModuleRemoteConfig] getAllRemoteConfigValuesInternal, Call failed:[" + ex.toString() + "]");
+                return new HashMap<>();
+            }
         }
     }
 
@@ -393,7 +369,9 @@ public class ModuleRemoteConfig extends ModuleBase {
      * @return
      */
     @NonNull Map<String, String[]> testingGetAllVariantsInternal() {
-        return variantContainer;
+        synchronized (remoteConfigLock) {
+            return new HashMap<>(variantContainer);
+        }
     }
 
     /**
@@ -403,20 +381,20 @@ public class ModuleRemoteConfig extends ModuleBase {
      * @return
      */
     @Nullable String[] testingGetVariantsForKeyInternal(@NonNull String key) {
-        String[] variantResponse = null;
-        if (variantContainer.containsKey(key)) {
-            variantResponse = variantContainer.get(key);
+        synchronized (remoteConfigLock) {
+            if (variantContainer.containsKey(key)) {
+                String[] arr = variantContainer.get(key);
+                return arr == null ? null : arr.clone();
+            }
+            return null;
         }
-
-        return variantResponse;
     }
 
-    void clearAndDownloadAfterIdChange(boolean valuesShouldBeCacheCleared) {
-        L.v("[RemoteConfig] Clearing remote config values and preparing to download after ID update, " + valuesShouldBeCacheCleared);
+    void clearAndDownloadAfterIdChange() {
+        L.v("[RemoteConfig] Clearing remote config values and preparing to download after ID update");
 
-        if (valuesShouldBeCacheCleared) {
-            CacheOrClearRCValuesIfNeeded();
-        }
+        CacheOrClearRCValuesIfNeeded();
+
         if (automaticDownloadTriggersEnabled && consentProvider.getConsent(Countly.CountlyFeatureNames.remoteConfig)) {
             updateRemoteConfigAfterIdChange = true;
         }
@@ -424,9 +402,11 @@ public class ModuleRemoteConfig extends ModuleBase {
 
     void CacheOrClearRCValuesIfNeeded() {
         L.v("[RemoteConfig] CacheOrClearRCValuesIfNeeded, cacheclearing values");
-        RemoteConfigValueStore rc = loadConfig();
-        rc.cacheClearValues();
-        saveConfig(rc);
+        synchronized (remoteConfigLock) {
+            RemoteConfigValueStore rc = loadConfig();
+            rc.cacheClearValues();
+            saveConfig(rc);
+        }
     }
 
     void NotifyDownloadCallbacks(RCDownloadCallback devProvidedCallback, RequestResult requestResult, String message, boolean fullUpdate, Map<String, RCData> downloadedValues) {
@@ -456,18 +436,15 @@ public class ModuleRemoteConfig extends ModuleBase {
     void onConsentChanged(@NonNull final List<String> consentChangeDelta, final boolean newConsent, @NonNull final ModuleConsent.ConsentChangeSource changeSource) {
         if (consentChangeDelta.contains(Countly.CountlyFeatureNames.remoteConfig) && changeSource == ChangeConsentCall) {
             if (newConsent) {
+                L.d("[RemoteConfig] onConsentChanged, Consent given, will update RC values");
                 //if consent was just given trigger automatic RC download if needed
                 RCAutomaticDownloadTrigger(false);
-            } else {
-                L.d("[RemoteConfig] removing remote-config consent. Clearing stored values");
-                clearValueStoreInternal();
-                // if consent is removed, we should clear remote config values
             }
         }
     }
 
     @Override
-    void deviceIdChanged() {
+    void deviceIdChanged(boolean withoutMerge) {
         L.v("[RemoteConfig] Device ID changed will update values: [" + updateRemoteConfigAfterIdChange + "]");
 
         if (updateRemoteConfigAfterIdChange) {
@@ -503,7 +480,7 @@ public class ModuleRemoteConfig extends ModuleBase {
          */
         public void clearStoredValues() {
             synchronized (_cly) {
-                L.i("[RemoteConfig] Calling 'clearStoredValues'");
+                L.i("[RemoteConfig] clearStoredValues");
 
                 clearValueStoreInternal();
             }
@@ -515,7 +492,7 @@ public class ModuleRemoteConfig extends ModuleBase {
          */
         public Map<String, Object> getAllValues() {
             synchronized (_cly) {
-                L.i("[RemoteConfig] Calling 'getAllValues'");
+                L.i("[RemoteConfig] getAllValues");
 
                 return getAllRemoteConfigValuesInternalLegacy();
             }
@@ -530,7 +507,7 @@ public class ModuleRemoteConfig extends ModuleBase {
          */
         public Object getValueForKey(String key) {
             synchronized (_cly) {
-                L.i("[RemoteConfig] Calling remoteConfigValueForKey, " + key);
+                L.i("[RemoteConfig] remoteConfigValueForKey, " + key);
 
                 return getRCValueLegacy(key);
             }
@@ -545,7 +522,7 @@ public class ModuleRemoteConfig extends ModuleBase {
          */
         public void updateExceptKeys(String[] keysToExclude, RemoteConfigCallback callback) {
             synchronized (_cly) {
-                L.i("[RemoteConfig] Manually calling to updateRemoteConfig with exclude keys");
+                L.i("[RemoteConfig] updateExceptKeys");
 
                 if (!consentProvider.getConsent(Countly.CountlyFeatureNames.remoteConfig)) {
                     if (callback != null) {
@@ -554,7 +531,7 @@ public class ModuleRemoteConfig extends ModuleBase {
                     return;
                 }
                 if (keysToExclude == null) {
-                    L.w("[RemoteConfig] updateRemoteConfigExceptKeys passed 'keys to ignore' array is null");
+                    L.w("[RemoteConfig] updateExceptKeys passed 'keys to ignore' array is null");
                 }
 
                 RCDownloadCallback innerCall = (downloadResult, error, fullValueUpdate, downloadedValues) -> {
@@ -576,7 +553,7 @@ public class ModuleRemoteConfig extends ModuleBase {
          */
         public void updateForKeysOnly(String[] keysToInclude, RemoteConfigCallback callback) {
             synchronized (_cly) {
-                L.i("[RemoteConfig] Manually calling to updateRemoteConfig with include keys");
+                L.i("[RemoteConfig] updateForKeysOnly");
                 if (!consentProvider.getConsent(Countly.CountlyFeatureNames.remoteConfig)) {
                     if (callback != null) {
                         callback.callback("No consent given");
@@ -584,7 +561,7 @@ public class ModuleRemoteConfig extends ModuleBase {
                     return;
                 }
                 if (keysToInclude == null) {
-                    L.w("[RemoteConfig] updateRemoteConfigExceptKeys passed 'keys to include' array is null");
+                    L.w("[RemoteConfig] updateForKeysOnly passed 'keys to include' array is null");
                 }
 
                 RCDownloadCallback innerCall = (downloadResult, error, fullValueUpdate, downloadedValues) -> {
@@ -605,7 +582,7 @@ public class ModuleRemoteConfig extends ModuleBase {
          */
         public void update(RemoteConfigCallback callback) {
             synchronized (_cly) {
-                L.i("[RemoteConfig] Manually calling to updateRemoteConfig");
+                L.i("[RemoteConfig] update");
 
                 if (!consentProvider.getConsent(Countly.CountlyFeatureNames.remoteConfig)) {
                     if (callback != null) {
@@ -633,7 +610,7 @@ public class ModuleRemoteConfig extends ModuleBase {
          */
         public void downloadOmittingKeys(@Nullable String[] keysToOmit, @Nullable RCDownloadCallback callback) {
             synchronized (_cly) {
-                L.i("[RemoteConfig] Manually calling to updateRemoteConfig with exclude keys");
+                L.i("[RemoteConfig] downloadOmittingKeys");
 
                 if (!consentProvider.getConsent(Countly.CountlyFeatureNames.remoteConfig)) {
                     if (callback != null) {
@@ -642,7 +619,7 @@ public class ModuleRemoteConfig extends ModuleBase {
                     return;
                 }
                 if (keysToOmit == null) {
-                    L.w("[RemoteConfig] updateRemoteConfigExceptKeys passed 'keys to ignore' array is null");
+                    L.w("[RemoteConfig] downloadOmittingKeys passed 'keys to ignore' array is null");
                 }
 
                 if (callback == null) {
@@ -663,7 +640,7 @@ public class ModuleRemoteConfig extends ModuleBase {
          */
         public void downloadSpecificKeys(@Nullable String[] keysToInclude, @Nullable RCDownloadCallback callback) {
             synchronized (_cly) {
-                L.i("[RemoteConfig] Manually calling to updateRemoteConfig with include keys");
+                L.i("[RemoteConfig] downloadSpecificKeys");
                 if (!consentProvider.getConsent(Countly.CountlyFeatureNames.remoteConfig)) {
                     if (callback != null) {
                         callback.callback(RequestResult.Error, null, false, null);
@@ -671,7 +648,7 @@ public class ModuleRemoteConfig extends ModuleBase {
                     return;
                 }
                 if (keysToInclude == null) {
-                    L.w("[RemoteConfig] updateRemoteConfigExceptKeys passed 'keys to include' array is null");
+                    L.w("[RemoteConfig] downloadSpecificKeys passed 'keys to include' array is null");
                 }
 
                 if (callback == null) {
@@ -690,7 +667,7 @@ public class ModuleRemoteConfig extends ModuleBase {
          */
         public void downloadAllKeys(@Nullable RCDownloadCallback callback) {
             synchronized (_cly) {
-                L.i("[RemoteConfig] Manually calling to update Remote Config v2");
+                L.i("[RemoteConfig] downloadAllKeys");
 
                 if (!consentProvider.getConsent(Countly.CountlyFeatureNames.remoteConfig)) {
                     if (callback != null) {
@@ -714,25 +691,78 @@ public class ModuleRemoteConfig extends ModuleBase {
          * @return The available RC values
          */
         public @NonNull Map<String, RCData> getValues() {
-            synchronized (_cly) {
-                L.i("[RemoteConfig] Getting all Remote config values v2");
-
+            L.i("[RemoteConfig] getValues");
+            synchronized (remoteConfigLock) {
                 return getAllRemoteConfigValuesInternal();
             }
+        }
+
+        /**
+         * Returns all available remote config values and enrolls to A/B tests for those values
+         *
+         * @return The available RC values
+         */
+        public @NonNull Map<String, RCData> getAllValuesAndEnroll() {
+            L.i("[RemoteConfig] getAllValuesAndEnroll");
+            Map<String, RCData> values;
+            synchronized (remoteConfigLock) {
+                values = getAllRemoteConfigValuesInternal();
+            }
+
+            if (!values.isEmpty()) {
+                Set<String> setOfKeys = values.keySet();
+                String[] arrayOfKeys = new String[setOfKeys.size()];
+                int i = 0;
+                for (String key : setOfKeys) {
+                    arrayOfKeys[i++] = key;
+                }
+                enrollIntoABTestsForKeys(arrayOfKeys);
+            } else {
+                L.i("[RemoteConfig] getAllValuesAndEnroll, No value to enroll");
+            }
+            return values;
         }
 
         /**
          * Return the remote config value for a specific key
          *
          * @param key Key for which the remote config value needs to be returned
-         * @return The returned value. If no value existed for the key then the inner object will be returned as "null"
+         * @return The returned value. If no value existed for the key then the inner object (value) will be returned as "null"
          */
-        public @NonNull RCData getValue(@Nullable String key) {
-            synchronized (_cly) {
-                L.i("[RemoteConfig] Getting Remote config values for key:[" + key + "] v2");
-
+        public @NonNull RCData getValue(final @Nullable String key) {
+            L.i("[RemoteConfig] getValue, key:[" + key + "]");
+            if (key == null || key.equals("")) {
+                L.i("[RemoteConfig] getValue, A valid key should be provided to get its value.");
+                return new RCData(null, true);
+            }
+            synchronized (remoteConfigLock) {
                 return getRCValue(key);
             }
+        }
+
+        /**
+         * Returns the remote config value for a specific key and enrolls to A/B tests for it
+         *
+         * @param key Key for which the remote config value needs to be returned
+         * @return The returned value. If no value existed for the key then the inner object will be returned as "null"
+         */
+        public @NonNull RCData getValueAndEnroll(@Nullable String key) {
+            L.i("[RemoteConfig] getValueAndEnroll, key:[" + key + "]");
+            if (key == null || key.equals("")) {
+                L.i("[RemoteConfig] getValueAndEnroll, A valid key should be provided to get its value.");
+                return new RCData(null, true);
+            }
+            RCData data;
+            synchronized (remoteConfigLock) {
+                data = getRCValue(key);
+            }
+            if (data.value != null) {
+                String[] arrayOfKeys = { key };
+                enrollIntoABTestsForKeys(arrayOfKeys);
+            } else {
+                L.i("[RemoteConfig] getValueAndEnroll, No value to enroll");
+            }
+            return data;
         }
 
         /**
@@ -742,10 +772,10 @@ public class ModuleRemoteConfig extends ModuleBase {
          */
         public void enrollIntoABTestsForKeys(@Nullable String[] keys) {
             synchronized (_cly) {
-                L.i("[RemoteConfig] Enrolling user into A/B tests.");
+                L.i("[RemoteConfig] enrollIntoABTestsForKeys");
 
                 if (keys == null || keys.length == 0) {
-                    L.w("[RemoteConfig] A key should be provided to enroll the user.");
+                    L.w("[RemoteConfig] enrollIntoABTestsForKeys, A key should be provided to enroll the user.");
                     return;
                 }
 
@@ -764,7 +794,7 @@ public class ModuleRemoteConfig extends ModuleBase {
          */
         public void exitABTestsForKeys(@Nullable String[] keys) {
             synchronized (_cly) {
-                L.i("[RemoteConfig] Removing user from A/B tests.");
+                L.i("[RemoteConfig] exitABTestsForKeys");
 
                 if (keys == null) {
                     keys = new String[0];
@@ -784,7 +814,10 @@ public class ModuleRemoteConfig extends ModuleBase {
          * @param callback The callback that should be added
          */
         public void registerDownloadCallback(@Nullable RCDownloadCallback callback) {
-            downloadCallbacks.add(callback);
+            synchronized (_cly) {
+                L.i("[RemoteConfig] registerDownloadCallback");
+                downloadCallbacks.add(callback);
+            }
         }
 
         /**
@@ -793,14 +826,20 @@ public class ModuleRemoteConfig extends ModuleBase {
          * @param callback The callback that should be removed
          */
         public void removeDownloadCallback(@Nullable RCDownloadCallback callback) {
-            downloadCallbacks.remove(callback);
+            synchronized (_cly) {
+                L.i("[RemoteConfig] removeDownloadCallback");
+                downloadCallbacks.remove(callback);
+            }
         }
 
         /**
          * Clear all stored remote config values.
          */
         public void clearAll() {
-            clearStoredValues();
+            synchronized (_cly) {
+                L.i("[RemoteConfig] clearAll");
+                clearStoredValues();
+            }
         }
 
         /**
@@ -812,9 +851,24 @@ public class ModuleRemoteConfig extends ModuleBase {
          */
         public @NonNull Map<String, String[]> testingGetAllVariants() {
             synchronized (_cly) {
-                L.i("[RemoteConfig] Calling 'testingGetAllVariants'");
+                L.i("[RemoteConfig] testingGetAllVariants");
 
                 return testingGetAllVariantsInternal();
+            }
+        }
+
+        /**
+         * Returns all experiment information as a Map<String, ExperimentInformation>
+         *
+         * This call is not meant for production. It should only be used to facilitate testing of A/B test experiments.
+         *
+         * @return Return the information of all available variants
+         */
+        public @NonNull Map<String, ExperimentInformation> testingGetAllExperimentInfo() {
+            synchronized (_cly) {
+                L.i("[RemoteConfig] testingGetAllExperimentInfo");
+
+                return experimentContainer;
             }
         }
 
@@ -828,7 +882,7 @@ public class ModuleRemoteConfig extends ModuleBase {
          */
         public @Nullable String[] testingGetVariantsForKey(@Nullable String key) {
             synchronized (_cly) {
-                L.i("[RemoteConfig] Calling 'testingGetVariantsForKey'");
+                L.i("[RemoteConfig] testingGetVariantsForKey");
 
                 if (key == null) {
                     L.i("[RemoteConfig] testingGetVariantsForKey, provided variant key can not be null");
@@ -848,7 +902,7 @@ public class ModuleRemoteConfig extends ModuleBase {
          */
         public void testingDownloadVariantInformation(@Nullable RCVariantCallback completionCallback) {
             synchronized (_cly) {
-                L.i("[RemoteConfig] Calling 'testingFetchVariantInformation'");
+                L.i("[RemoteConfig] testingFetchVariantInformation");
 
                 if (!consentProvider.getConsent(Countly.CountlyFeatureNames.remoteConfig)) {
                     return;
@@ -859,7 +913,31 @@ public class ModuleRemoteConfig extends ModuleBase {
                     };
                 }
 
-                testingFetchVariantInformationInternal(completionCallback);
+                testingFetchVariantInformationInternal(completionCallback, false);
+            }
+        }
+
+        /**
+         * Download all A/B testing experiments information
+         *
+         * This call is not meant for production. It should only be used to facilitate testing of A/B test experiments.
+         *
+         * @param completionCallback this callback will be called when the network request finished
+         */
+        public void testingDownloadExperimentInformation(@Nullable RCVariantCallback completionCallback) {
+            synchronized (_cly) {
+                L.i("[RemoteConfig] testingDownloadExperimentInformation");
+
+                if (!consentProvider.getConsent(Countly.CountlyFeatureNames.remoteConfig)) {
+                    return;
+                }
+
+                if (completionCallback == null) {
+                    completionCallback = (result, error) -> {
+                    };
+                }
+
+                testingFetchVariantInformationInternal(completionCallback, true);
             }
         }
 
@@ -874,7 +952,7 @@ public class ModuleRemoteConfig extends ModuleBase {
          */
         public void testingEnrollIntoVariant(@Nullable String keyName, String variantName, @Nullable RCVariantCallback completionCallback) {
             synchronized (_cly) {
-                L.i("[RemoteConfig] Calling 'testingEnrollIntoVariant'");
+                L.i("[RemoteConfig] testingEnrollIntoVariant");
 
                 if (!consentProvider.getConsent(Countly.CountlyFeatureNames.remoteConfig)) {
                     return;

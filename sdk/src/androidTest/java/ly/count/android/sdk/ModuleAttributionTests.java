@@ -1,21 +1,14 @@
 package ly.count.android.sdk;
 
-import android.app.Instrumentation;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
-import androidx.test.platform.app.InstrumentationRegistry;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
-import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
-import static androidx.test.InstrumentationRegistry.getContext;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
@@ -45,7 +38,7 @@ public class ModuleAttributionTests {
 
     @Before
     public void setUp() {
-        countlyStore = new CountlyStore(InstrumentationRegistry.getInstrumentation().getContext(), mock(ModuleLog.class));
+        countlyStore = new CountlyStore(TestUtils.getContext(), mock(ModuleLog.class));
         countlyStore.clear();
 
         cid_1 = "abc";
@@ -124,7 +117,6 @@ public class ModuleAttributionTests {
 
         RequestQueueProvider rqp = mock(RequestQueueProvider.class);
         Countly mCountly = new Countly().init(TestUtils.createAttributionCountlyConfig(false, null, null, rqp, null, null, ia_1));
-
         verify(rqp, times(1)).sendIndirectAttribution(ia_1_string);
         verify(rqp, times(0)).sendDirectAttributionLegacy(any(String.class), any(String.class));
     }

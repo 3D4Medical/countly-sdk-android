@@ -31,24 +31,18 @@ import android.view.WindowManager;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import java.io.UnsupportedEncodingException;
 import java.net.URLDecoder;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.Locale;
 import java.util.Map;
 import org.json.JSONException;
 import org.json.JSONObject;
+import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
-import static androidx.test.InstrumentationRegistry.getContext;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotNull;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verifyZeroInteractions;
 import static org.mockito.Mockito.when;
 
 @RunWith(AndroidJUnit4.class)
@@ -80,9 +74,9 @@ public class DeviceInfoTests {
     @Test
     public void testGetResolution() {
         final DisplayMetrics metrics = new DisplayMetrics();
-        ((WindowManager) getContext().getSystemService(Context.WINDOW_SERVICE)).getDefaultDisplay().getMetrics(metrics);
+        ((WindowManager) TestUtils.getContext().getSystemService(Context.WINDOW_SERVICE)).getDefaultDisplay().getRealMetrics(metrics);
         final String expected = metrics.widthPixels + "x" + metrics.heightPixels;
-        assertEquals(expected, regularDeviceInfo.mp.getResolution(getContext()));
+        assertEquals(expected, regularDeviceInfo.mp.getResolution(TestUtils.getContext()));
     }
 
     @Test
@@ -145,7 +139,7 @@ public class DeviceInfoTests {
         assertEquals("XXXHDPI", regularDeviceInfo.mp.getDensity(mockContext));
         mockContext = mockContextForTestingDensity(0);
         assertEquals("other", regularDeviceInfo.mp.getDensity(mockContext));
-        mockContext = mockContextForTestingDensity(1234567890);
+        mockContext = mockContextForTestingDensity(1_234_567_890);
         assertEquals("other", regularDeviceInfo.mp.getDensity(mockContext));
     }
 
@@ -224,17 +218,18 @@ public class DeviceInfoTests {
         json.put("_device", regularDeviceInfo.mp.getDevice());
         json.put("_os", regularDeviceInfo.mp.getOS());
         json.put("_os_version", regularDeviceInfo.mp.getOSVersion());
-        if (!"".equals(regularDeviceInfo.mp.getCarrier(getContext()))) { // ensure tests pass on non-cellular devices
-            json.put("_carrier", regularDeviceInfo.mp.getCarrier(getContext()));
+        if (!"".equals(regularDeviceInfo.mp.getCarrier(TestUtils.getContext()))) { // ensure tests pass on non-cellular devices
+            json.put("_carrier", regularDeviceInfo.mp.getCarrier(TestUtils.getContext()));
         }
-        json.put("_resolution", regularDeviceInfo.mp.getResolution(getContext()));
-        json.put("_density", regularDeviceInfo.mp.getDensity(getContext()));
+        json.put("_resolution", regularDeviceInfo.mp.getResolution(TestUtils.getContext()));
+        json.put("_density", regularDeviceInfo.mp.getDensity(TestUtils.getContext()));
         json.put("_locale", regularDeviceInfo.mp.getLocale());
-        json.put("_app_version", regularDeviceInfo.mp.getAppVersion(getContext()));
+        json.put("_app_version", regularDeviceInfo.mp.getAppVersion(TestUtils.getContext()));
         json.put("_manufacturer", regularDeviceInfo.mp.getManufacturer());
-        json.put("_device_type", regularDeviceInfo.mp.getDeviceType(getContext()));
+        json.put("_has_hinge", regularDeviceInfo.mp.hasHinge(TestUtils.getContext()));
+        json.put("_device_type", regularDeviceInfo.mp.getDeviceType(TestUtils.getContext()));
 
-        String calculatedMetrics = URLDecoder.decode(regularDeviceInfo.getMetrics(getContext(), regularDeviceInfo, null), "UTF-8");
+        String calculatedMetrics = URLDecoder.decode(regularDeviceInfo.getMetrics(TestUtils.getContext(), null, new ModuleLog()), "UTF-8");
         final JSONObject calculatedJSON = new JSONObject(calculatedMetrics);
         TestUtils.bothJSONObjEqual(json, calculatedJSON);
     }
@@ -250,20 +245,21 @@ public class DeviceInfoTests {
         json.put("_device", regularDeviceInfo.mp.getDevice());
         json.put("_os", regularDeviceInfo.mp.getOS());
         json.put("_os_version", regularDeviceInfo.mp.getOSVersion());
-        if (!"".equals(regularDeviceInfo.mp.getCarrier(getContext()))) { // ensure tests pass on non-cellular devices
-            json.put("_carrier", regularDeviceInfo.mp.getCarrier(getContext()));
+        if (!"".equals(regularDeviceInfo.mp.getCarrier(TestUtils.getContext()))) { // ensure tests pass on non-cellular devices
+            json.put("_carrier", regularDeviceInfo.mp.getCarrier(TestUtils.getContext()));
         }
-        json.put("_resolution", regularDeviceInfo.mp.getResolution(getContext()));
-        json.put("_density", regularDeviceInfo.mp.getDensity(getContext()));
+        json.put("_resolution", regularDeviceInfo.mp.getResolution(TestUtils.getContext()));
+        json.put("_density", regularDeviceInfo.mp.getDensity(TestUtils.getContext()));
         json.put("_locale", regularDeviceInfo.mp.getLocale());
-        json.put("_app_version", regularDeviceInfo.mp.getAppVersion(getContext()));
+        json.put("_app_version", regularDeviceInfo.mp.getAppVersion(TestUtils.getContext()));
         json.put("_manufacturer", regularDeviceInfo.mp.getManufacturer());
-        json.put("_device_type", regularDeviceInfo.mp.getDeviceType(getContext()));
+        json.put("_device_type", regularDeviceInfo.mp.getDeviceType(TestUtils.getContext()));
+        json.put("_has_hinge", regularDeviceInfo.mp.hasHinge(TestUtils.getContext()));
         json.put("123", "bb");
         json.put("456", "cc");
         json.put("Test", "aa");
 
-        String calculatedMetrics = URLDecoder.decode(regularDeviceInfo.getMetrics(getContext(), regularDeviceInfo, metricOverride), "UTF-8");
+        String calculatedMetrics = URLDecoder.decode(regularDeviceInfo.getMetrics(TestUtils.getContext(), metricOverride, new ModuleLog()), "UTF-8");
         final JSONObject calculatedJSON = new JSONObject(calculatedMetrics);
         TestUtils.bothJSONObjEqual(json, calculatedJSON);
     }
@@ -291,11 +287,27 @@ public class DeviceInfoTests {
         json.put("_locale", "d4");
         json.put("_app_version", "d5");
         json.put("_manufacturer", regularDeviceInfo.mp.getManufacturer());
-        json.put("_device_type", regularDeviceInfo.mp.getDeviceType(getContext()));
+        json.put("_has_hinge", regularDeviceInfo.mp.hasHinge(TestUtils.getContext()));
+        json.put("_device_type", regularDeviceInfo.mp.getDeviceType(TestUtils.getContext()));
         json.put("asd", "123");
 
-        String calculatedMetrics = URLDecoder.decode(regularDeviceInfo.getMetrics(getContext(), regularDeviceInfo, metricOverride), "UTF-8");
+        String calculatedMetrics = URLDecoder.decode(regularDeviceInfo.getMetrics(TestUtils.getContext(), metricOverride, new ModuleLog()), "UTF-8");
         final JSONObject calculatedJSON = new JSONObject(calculatedMetrics);
         TestUtils.bothJSONObjEqual(json, calculatedJSON);
+    }
+
+    @Test
+    public void getAppVersionWithOverride() {
+        Map<String, String> metricOverride = new HashMap<>();
+        metricOverride.put("_app_version", "d5");
+        Assert.assertNotNull(regularDeviceInfo.getAppVersionWithOverride(TestUtils.getContext(), null));
+
+        assertEquals("d5", regularDeviceInfo.getAppVersionWithOverride(TestUtils.getContext(), metricOverride));
+
+        metricOverride.put("_app_version", null);
+        Assert.assertNotNull(regularDeviceInfo.getAppVersionWithOverride(TestUtils.getContext(), metricOverride));
+
+        metricOverride.put("_app_version", "");
+        assertEquals("", regularDeviceInfo.getAppVersionWithOverride(TestUtils.getContext(), metricOverride));
     }
 }
