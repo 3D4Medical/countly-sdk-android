@@ -15,6 +15,7 @@ import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
@@ -28,9 +29,12 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import java.lang.ref.WeakReference;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -43,6 +47,8 @@ class ContentOverlayView extends FrameLayout {
     TransparentActivityConfig configLandscape;
     int currentOrientation;
     private ContentCallback contentCallback;
+    private final Set<String> allowedLinkSchemes;
+    private final ContentUrlHandler contentUrlHandler;
     private Runnable onCloseRunnable;
     private Runnable onWidgetCancelRunnable;
     private boolean isClosed = false;
@@ -56,13 +62,40 @@ class ContentOverlayView extends FrameLayout {
     private ComponentCallbacks orientationCallback;
     private Application.ActivityLifecycleCallbacks activityLifecycleCallbacks;
 
+    // Returns a Context suitable for constructing the overlay's Views without retaining
+    // a strong Java reference to the constructing Activity:
+    //   - Pre-API 31: Application context (current behavior; no StrictMode UI-context check exists).
+    //   - API 31+: createConfigurationContext from the Activity. The returned ContextImpl is a
+    //     lightweight wrapper that does not strongly retain the Activity instance — only an
+    //     IBinder activity token, which does not pin the Activity for GC.
+    // Note: createConfigurationContext does not produce a UI context per Android's mIsUiContext
+    // contract; the StrictMode#detectIncorrectContextUse fix for getSystemService(WINDOW_SERVICE)
+    // lives in UtilsDevice.obtainWindowManager (which uses createWindowContext as a fallback).
+    @NonNull
+    private static Context resolveOverlayContext(@NonNull Activity activity) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                return activity.createConfigurationContext(activity.getResources().getConfiguration());
+            } catch (Throwable ignored) {
+                // Fall back to Application context if config-context creation fails.
+            }
+        }
+        return activity.getApplicationContext();
+    }
+
     @SuppressLint("SetJavaScriptEnabled") ContentOverlayView(@NonNull Activity activity,
         @NonNull TransparentActivityConfig portrait,
         @NonNull TransparentActivityConfig landscape,
         int orientation,
         @Nullable ContentCallback callback,
-        @NonNull Runnable onClose) {
-        super(activity);
+        @NonNull Runnable onClose,
+        @Nullable Set<String> allowedLinkSchemes,
+        @Nullable ContentUrlHandler contentUrlHandler) {
+        // View.mContext must not pin the constructing activity (overlay outlives activity
+        // transitions; window attachment uses currentHostActivity). On API 31+ we additionally
+        // need a UI context to satisfy StrictMode#detectIncorrectContextUse — see
+        // resolveOverlayContext above.
+        super(resolveOverlayContext(activity));
 
         this.configPortrait = portrait;
         this.configLandscape = landscape;
@@ -70,6 +103,9 @@ class ContentOverlayView extends FrameLayout {
         this.contentCallback = callback;
         this.onCloseRunnable = onClose;
         this.currentHostActivity = activity;
+        // Defensive copy so a later config change cannot retroactively alter this overlay's policy.
+        this.allowedLinkSchemes = allowedLinkSchemes == null ? null : new HashSet<>(allowedLinkSchemes);
+        this.contentUrlHandler = contentUrlHandler;
 
         setBackgroundColor(Color.TRANSPARENT);
         setClickable(false);
@@ -96,45 +132,112 @@ class ContentOverlayView extends FrameLayout {
 
     private void registerActivityLifecycleCallback(@NonNull Activity activity) {
         unregisterActivityLifecycleCallback();
-        activityLifecycleCallbacks = new Application.ActivityLifecycleCallbacks() {
-            @Override public void onActivityCreated(@NonNull Activity a, @Nullable android.os.Bundle b) {
-            }
-
-            @Override public void onActivityStarted(@NonNull Activity a) {
-            }
-
-            @Override public void onActivityResumed(@NonNull Activity a) {
-            }
-
-            @Override public void onActivityPaused(@NonNull Activity a) {
-            }
-
-            @Override
-            public void onActivityStopped(@NonNull Activity a) {
-                if (a == currentHostActivity && isAddedToWindow && a.isFinishing()) {
-                    Log.d(Countly.TAG, "[ContentOverlayView] onActivityStopped, host activity is finishing, removing from window");
-                    removeFromWindow();
-                }
-            }
-
-            @Override public void onActivitySaveInstanceState(@NonNull Activity a, @NonNull android.os.Bundle b) {
-            }
-
-            @Override
-            public void onActivityDestroyed(@NonNull Activity a) {
-                if (a == currentHostActivity && isAddedToWindow) {
-                    Log.d(Countly.TAG, "[ContentOverlayView] onActivityDestroyed, host activity destroyed, removing from window");
-                    removeFromWindow();
-                }
-            }
-        };
+        activityLifecycleCallbacks = new OverlayLifecycleCallbacks(this);
         activity.getApplication().registerActivityLifecycleCallbacks(activityLifecycleCallbacks);
+    }
+
+    /**
+     * Static class to avoid implicit this$0 reference to the outer ContentOverlayView.
+     * Anonymous-inner-class callbacks registered with Application#mActivityLifecycleCallbacks
+     * leak the outer instance for the entire process lifetime if any future code path drops
+     * the overlay without invoking destroy()/close(). The WeakReference + self-cleanup pattern
+     * lets the overlay be GC'd as soon as nothing else holds a strong ref to it; the dormant
+     * callback then removes itself from the Application's list on its next invocation.
+     *
+     * NOTE on two separate, non-fixable LeakCanary reports — both architectural, neither
+     * is true memory growth:
+     *
+     * 1. System-singleton reattachment retention: when the same overlay is shown across
+     * multiple activity transitions (View.mWindowAttachCount grows), various Android
+     * system singletons hold a reference to the currently-attached ViewRootImpl. The
+     * two retainers we've observed are InputMethodManager#mCurRootView (set when the
+     * user types into the WebView) and WindowManagerGlobal#mRoots (the process-wide
+     * list of attached ViewRootImpls, always populated for any attached window).
+     * LeakCanary may report the overlay as "leaking" while its own analyzer also
+     * reports the View is currently attached — that combination is the heuristic
+     * false-positive signal (one overlay reused, not N overlays leaked). Both
+     * references are released by the framework when the overlay's window is detached
+     * or rebound to another window.
+     *
+     * 2. ModuleContent.contentOverlay retention while backgrounded: when no activities
+     * are visible, ModuleContent.onActivityStopped(count=0) calls detachFromWindow on
+     * the overlay (to avoid WindowLeaked) but intentionally keeps the contentOverlay
+     * field non-null so the same instance can be re-attached when the user returns.
+     * LeakCanary sees a detached View still strongly referenced through the Countly
+     * singleton and reports a "leak". This is bounded (single field, one overlay
+     * instance) and released the next time ModuleContent replaces or clears the cached
+     * overlay reference. Not a growing-over-time leak — intentional caching for the
+     * user-returns-to-same-content UX. Process kill (SIGKILL) reclaims it along with
+     * everything else, so persistence-on-kill is a non-concern.
+     */
+    private static final class OverlayLifecycleCallbacks implements Application.ActivityLifecycleCallbacks {
+        private final WeakReference<ContentOverlayView> overlayRef;
+
+        OverlayLifecycleCallbacks(@NonNull ContentOverlayView overlay) {
+            this.overlayRef = new WeakReference<>(overlay);
+        }
+
+        /** Returns the overlay if still alive; otherwise self-unregisters and returns null. */
+        @Nullable
+        private ContentOverlayView resolveOrCleanup(@NonNull Activity a) {
+            ContentOverlayView overlay = overlayRef.get();
+            if (overlay == null) {
+                try {
+                    a.getApplication().unregisterActivityLifecycleCallbacks(this);
+                } catch (Exception ignored) {
+                    // Application may already be tearing down; safe to ignore.
+                }
+            }
+            return overlay;
+        }
+
+        @Override public void onActivityCreated(@NonNull Activity a, @Nullable android.os.Bundle b) {
+        }
+
+        @Override public void onActivityStarted(@NonNull Activity a) {
+            // Probe in start callbacks too so dead callbacks don't linger across activity navigations.
+            resolveOrCleanup(a);
+        }
+
+        @Override public void onActivityResumed(@NonNull Activity a) {
+        }
+
+        @Override public void onActivityPaused(@NonNull Activity a) {
+        }
+
+        @Override
+        public void onActivityStopped(@NonNull Activity a) {
+            ContentOverlayView overlay = resolveOrCleanup(a);
+            if (overlay == null) return;
+            if (a == overlay.currentHostActivity && overlay.isAddedToWindow && a.isFinishing()) {
+                Log.d(Countly.TAG, "[ContentOverlayView] onActivityStopped, host activity is finishing, removing from window");
+                overlay.removeFromWindow();
+            }
+        }
+
+        @Override public void onActivitySaveInstanceState(@NonNull Activity a, @NonNull android.os.Bundle b) {
+        }
+
+        @Override
+        public void onActivityDestroyed(@NonNull Activity a) {
+            ContentOverlayView overlay = resolveOrCleanup(a);
+            if (overlay == null) return;
+            if (a == overlay.currentHostActivity) {
+                if (overlay.isAddedToWindow) {
+                    Log.d(Countly.TAG, "[ContentOverlayView] onActivityDestroyed, host activity destroyed, removing from window");
+                    overlay.removeFromWindow();
+                }
+                // Drop the strong reference to the destroyed activity so it can be GC'd.
+                // The overlay is reattached via ModuleContent.onActivityStarted, which calls attachToActivity()
+                // and re-sets currentHostActivity for the next host.
+                overlay.currentHostActivity = null;
+            }
+        }
     }
 
     private void unregisterActivityLifecycleCallback() {
         if (activityLifecycleCallbacks != null) {
             try {
-                getContext().getApplicationContext();
                 ((Application) getContext().getApplicationContext())
                     .unregisterActivityLifecycleCallbacks(activityLifecycleCallbacks);
             } catch (Exception e) {
@@ -145,27 +248,54 @@ class ContentOverlayView extends FrameLayout {
     }
 
     private void registerOrientationCallback(@NonNull Context context) {
-        orientationCallback = new ComponentCallbacks() {
-            @Override
-            public void onConfigurationChanged(@NonNull Configuration newConfig) {
-                if (isClosed || currentOrientation == newConfig.orientation) {
-                    return;
-                }
-                Log.d(Countly.TAG, "[ContentOverlayView] onConfigurationChanged, orientation changed from [" + currentOrientation + "] to [" + newConfig.orientation + "]");
-                currentOrientation = newConfig.orientation;
+        Context appContext = context.getApplicationContext();
+        orientationCallback = new OverlayComponentCallbacks(this, appContext);
+        appContext.registerComponentCallbacks(orientationCallback);
+    }
 
-                Activity activity = currentHostActivity;
-                if (activity != null && !activity.isFinishing()) {
-                    handleOrientationChange(activity);
-                }
-            }
+    /**
+     * Static class to avoid implicit this$0 reference to the outer ContentOverlayView.
+     * Same leak-avoidance pattern as OverlayLifecycleCallbacks — see that class for details.
+     */
+    private static final class OverlayComponentCallbacks implements ComponentCallbacks {
+        private final WeakReference<ContentOverlayView> overlayRef;
+        private final WeakReference<Context> appContextRef;
 
-            @Override
-            public void onLowMemory() {
-                // no-op
+        OverlayComponentCallbacks(@NonNull ContentOverlayView overlay, @NonNull Context appContext) {
+            this.overlayRef = new WeakReference<>(overlay);
+            this.appContextRef = new WeakReference<>(appContext);
+        }
+
+        @Override
+        public void onConfigurationChanged(@NonNull Configuration newConfig) {
+            ContentOverlayView overlay = overlayRef.get();
+            if (overlay == null) {
+                Context appContext = appContextRef.get();
+                if (appContext != null) {
+                    try {
+                        appContext.unregisterComponentCallbacks(this);
+                    } catch (Exception ignored) {
+                        // App may be tearing down; safe to ignore.
+                    }
+                }
+                return;
             }
-        };
-        context.getApplicationContext().registerComponentCallbacks(orientationCallback);
+            if (overlay.isClosed || overlay.currentOrientation == newConfig.orientation) {
+                return;
+            }
+            Log.d(Countly.TAG, "[ContentOverlayView] onConfigurationChanged, orientation changed from [" + overlay.currentOrientation + "] to [" + newConfig.orientation + "]");
+            overlay.currentOrientation = newConfig.orientation;
+
+            Activity activity = overlay.currentHostActivity;
+            if (activity != null && !activity.isFinishing()) {
+                overlay.handleOrientationChange(activity);
+            }
+        }
+
+        @Override
+        public void onLowMemory() {
+            // no-op
+        }
     }
 
     private void unregisterOrientationCallback() {
@@ -185,6 +315,50 @@ class ContentOverlayView extends FrameLayout {
             }
         }
         return super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        // Dynamically transfer IME focus between the overlay and the host activity:
+        //   - ACTION_OUTSIDE (delivered because of FLAG_WATCH_OUTSIDE_TOUCH): user
+        //     touched outside the overlay's bounds; the touch already passed through
+        //     to the activity via FLAG_NOT_TOUCH_MODAL, but we additionally restore
+        //     FLAG_NOT_FOCUSABLE so the activity's EditText can claim IME focus.
+        //   - ACTION_DOWN (touch inside the overlay's bounds): clear FLAG_NOT_FOCUSABLE
+        //     so the WebView's form fields can bring up the keyboard.
+        // Consumes nothing; existing touch handling (WebView, etc.) continues normally.
+        if (ev.getAction() == MotionEvent.ACTION_OUTSIDE) {
+            setWindowFocusable(false);
+            return true;
+        }
+        if (ev.getAction() == MotionEvent.ACTION_DOWN) {
+            setWindowFocusable(true);
+        }
+        return super.dispatchTouchEvent(ev);
+    }
+
+    private void setWindowFocusable(boolean focusable) {
+        if (!isAddedToWindow || windowManager == null) {
+            return;
+        }
+        try {
+            WindowManager.LayoutParams lp = (WindowManager.LayoutParams) getLayoutParams();
+            if (lp == null) {
+                return;
+            }
+            boolean alreadyFocusable = (lp.flags & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0;
+            if (alreadyFocusable == focusable) {
+                return;
+            }
+            if (focusable) {
+                lp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+            } else {
+                lp.flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+            }
+            windowManager.updateViewLayout(this, lp);
+        } catch (Exception e) {
+            Log.w(Countly.TAG, "[ContentOverlayView] setWindowFocusable, failed to update flags", e);
+        }
     }
 
     private TransparentActivityConfig getCurrentConfig() {
@@ -210,9 +384,19 @@ class ContentOverlayView extends FrameLayout {
             }
         }
 
+        // FLAG_NOT_FOCUSABLE: overlay does NOT grab IME focus by default, so the
+        //   underlying Activity's EditText can receive keyboard input even while the
+        //   overlay is shown. Toggled off in dispatchTouchEvent on inside touches so
+        //   the WebView's <input>/<textarea> can still bring up the keyboard.
+        // FLAG_WATCH_OUTSIDE_TOUCH: deliver an ACTION_OUTSIDE event to the overlay
+        //   when the user touches outside its bounds, so we can return focus to the
+        //   non-focusable state. The actual touch still passes through to the host
+        //   activity via FLAG_NOT_TOUCH_MODAL.
         int flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
             | WindowManager.LayoutParams.FLAG_LAYOUT_INSET_DECOR
-            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
+            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+            | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
 
         if (!isContentLoaded) {
             flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
@@ -358,6 +542,26 @@ class ContentOverlayView extends FrameLayout {
 
     private void removeFromWindow() {
         if (isAddedToWindow && windowManager != null) {
+            // Expedite any pending scrollbar-fade Runnables: scrolling inside the WebView
+            // schedules a ScrollabilityCache fade Runnable on the main MessageQueue. If
+            // the View is detached before that Runnable fires, the pending Message keeps
+            // ViewRootImpl alive (and through it, this overlay) for the platform's
+            // scrollbar-fade window — visible as a transient leak under repeated show/close
+            // cycles. Calling awakenScrollBars(0) re-schedules the existing fade with zero
+            // delay, so the Message drains on the next message-loop iteration and the View
+            // becomes GC-eligible promptly. No-op if mScrollCache wasn't created (no scrolling
+            // occurred). Only the WebView can have a scroll cache here — the FrameLayout
+            // itself is non-scrollable.
+            if (webView instanceof CountlyWebView) {
+                try {
+                    ((CountlyWebView) webView).expediteScrollbarFade();
+                } catch (Exception e) {
+                    // Best-effort drain; if this ever throws, leave a breadcrumb so a future
+                    // regression doesn't silently re-introduce the transient ViewRoot retention.
+                    Log.w(Countly.TAG, "[ContentOverlayView] removeFromWindow, scrollbar fade expedite failed", e);
+                }
+            }
+
             try {
                 // Use removeViewImmediate for synchronous removal to prevent WindowLeaked.
                 // WindowManager.removeView() is async (posts MSG_DIE), so the view may still
@@ -578,12 +782,12 @@ class ContentOverlayView extends FrameLayout {
 
     private void eventAction(Map<String, Object> query) {
         Log.i(Countly.TAG, "[ContentOverlayView] eventAction, event action detected");
-        if (query.containsKey("event")) {
-            JSONArray event = (JSONArray) query.get("event");
-            if (event == null) {
-                Log.w(Countly.TAG, "[ContentOverlayView] eventAction, event is null");
-                return;
-            }
+        // splitQuery only stores "event" as a JSONArray when its JSON validates; a malformed payload
+        // from web content falls back to a raw String, so guard the cast (as resizeMeAction guards
+        // resize_me) to keep a ClassCastException from propagating out of shouldOverrideUrlLoading.
+        Object eventObj = query.get("event");
+        if (eventObj instanceof JSONArray) {
+            JSONArray event = (JSONArray) eventObj;
             for (int i = 0; i < event.length(); i++) {
                 try {
                     JSONObject eventJson = event.getJSONObject(i);
@@ -621,6 +825,53 @@ class ContentOverlayView extends FrameLayout {
         }
     }
 
+    private void startActivityFromOverlay(@NonNull Intent intent) {
+        // Prefer the current host activity so the launched intent stays in the same task.
+        // Fall back to Application context with NEW_TASK (mContext is App since the overlay
+        // outlives activities), which is the only legal way to start an activity from a
+        // non-activity context.
+        Activity host = currentHostActivity;
+        if (host != null && !host.isFinishing() && !host.isDestroyed()) {
+            host.startActivity(intent);
+        } else {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(intent);
+        }
+    }
+
+    // Dispatches an ACTION_VIEW intent for a URL originating from web content, gated by the shared
+    // scheme policy: with no allow-list the dangerous schemes (file/content/javascript/jar/data) are
+    // blocked while http(s) and deep links are allowed; with an allow-list configured, only those
+    // schemes pass. Component/selector and flags are cleared so the intent cannot be redirected to a
+    // specific (possibly internal) target.
+    private void startSafeExternalIntent(@NonNull String url) {
+        // Give the app's content URL handler first refusal (e.g. to route its own deep link). If it
+        // reports it handled the URL, the SDK does not dispatch an intent. A handler exception is
+        // caught so it can never break link handling; on false/absent handler the SDK opens as usual.
+        if (contentUrlHandler != null) {
+            try {
+                if (contentUrlHandler.onContentUrl(url)) {
+                    Log.d(Countly.TAG, "[ContentOverlayView] startSafeExternalIntent, url handled by content URL handler: [" + url + "]");
+                    return;
+                }
+            } catch (Throwable t) {
+                Log.e(Countly.TAG, "[ContentOverlayView] startSafeExternalIntent, content URL handler threw", t);
+            }
+        }
+
+        Uri uri = Uri.parse(url);
+        String scheme = uri.getScheme();
+        if (!Utils.isExternalSchemeAllowed(scheme, allowedLinkSchemes)) {
+            Log.w(Countly.TAG, "[ContentOverlayView] startSafeExternalIntent, blocked link with disallowed scheme: [" + scheme + "]");
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+        intent.setComponent(null);
+        intent.setSelector(null);
+        intent.setFlags(0);
+        startActivityFromOverlay(intent);
+    }
+
     private boolean linkAction(Map<String, Object> query, WebView view) {
         Log.i(Countly.TAG, "[ContentOverlayView] linkAction, link action detected");
         if (!query.containsKey("link")) {
@@ -631,8 +882,7 @@ class ContentOverlayView extends FrameLayout {
             return false;
         }
 
-        Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(link.toString()));
-        view.getContext().startActivity(intent);
+        startSafeExternalIntent(link.toString());
         return true;
     }
 
@@ -684,6 +934,22 @@ class ContentOverlayView extends FrameLayout {
         }
     }
 
+    // Reserved content-communication param keys. Their names are reserved: a value (a link, or a
+    // segmentation string) that literally contains "&<key>=<something-that-validates>" may be
+    // mis-split. This is documented for integrators.
+    private static final String[] RESERVED_KEYS = {"action", "event", "resize_me", "close", "link"};
+
+    // The whole action URL is already percent-decoded (CountlyWebViewClient), so values are in plain
+    // form. Two params can carry a literal '&' in their value: "link" (sent unencoded, may hold its
+    // own query string) and a decoded "event"/"resize_me" JSON (segmentation strings can contain
+    // '&'). A plain '&' split would therefore mis-slice them, and the params can appear in any order.
+    //
+    // Instead we span the query from the END: at each step we take the right-most reserved marker
+    // ("&<key>=") whose value VALIDATES for that key (event/resize_me = JSON, close = 0/1, action =
+    // a known verb, link = has a URI scheme), record it, and shrink the span to its left. A marker
+    // whose value does NOT validate is treated as ordinary text inside an enclosing value (so it is
+    // skipped and absorbed by an outer param). What remains at the front is the comm-url-adjacent
+    // identifier ("?cly_x_action_event=1" / "?cly_widget_command=1"), parsed verbatim with its '?'.
     private Map<String, Object> splitQuery(@NonNull String url) {
         Map<String, Object> query_pairs = new HashMap<>();
         String[] pairs = url.split(Utils.COMM_URL + "/?");
@@ -691,29 +957,105 @@ class ContentOverlayView extends FrameLayout {
             return query_pairs;
         }
 
-        String[] pairs2 = pairs[1].split("&");
-        for (String pair : pairs2) {
-            int idx = pair.indexOf('=');
-            if (idx < 0) {
-                continue;
-            }
-            String key = pair.substring(0, idx);
-            String value = pair.substring(idx + 1);
+        String q = pairs[1];
+        int end = q.length();
 
-            try {
-                if ("event".equals(key)) {
-                    query_pairs.put(key, new JSONArray(value));
-                } else if ("resize_me".equals(key)) {
-                    query_pairs.put(key, new JSONObject(value));
-                } else {
-                    query_pairs.put(key, value);
+        while (end > 0) {
+            int chosenIdx = -1;
+            String chosenKey = null;
+            Object chosenValue = null;
+
+            // Right-to-left, pick the first reserved marker whose value validates. Scanning from the
+            // right lets an inner (invalid) marker be absorbed into an outer, valid value.
+            int searchFrom = end;
+            while (searchFrom > 0) {
+                int marker = -1;
+                String markerKey = null;
+                for (String key : RESERVED_KEYS) {
+                    int idx = q.lastIndexOf("&" + key + "=", searchFrom - 1);
+                    if (idx > marker && idx + key.length() + 2 <= end) {
+                        marker = idx;
+                        markerKey = key;
+                    }
                 }
-            } catch (JSONException e) {
-                Log.e(Countly.TAG, "[ContentOverlayView] splitQuery, Failed to parse JSON", e);
+                if (marker < 0) {
+                    break;
+                }
+                String value = q.substring(marker + markerKey.length() + 2, end);
+                Object parsed = validateReservedValue(markerKey, value);
+                if (parsed != null) {
+                    chosenIdx = marker;
+                    chosenKey = markerKey;
+                    chosenValue = parsed;
+                    break;
+                }
+                // Not a real param -> ordinary text; keep looking further left.
+                searchFrom = marker;
+            }
+
+            if (chosenIdx < 0) {
+                break;
+            }
+            query_pairs.put(chosenKey, chosenValue);
+            end = chosenIdx;
+        }
+
+        // Remaining prefix is the identifier param(s) adjacent to the comm URL (leading '?' kept).
+        for (String pair : q.substring(0, end).split("&")) {
+            int idx = pair.indexOf('=');
+            if (idx >= 0) {
+                query_pairs.put(pair.substring(0, idx), pair.substring(idx + 1));
             }
         }
 
         return query_pairs;
+    }
+
+    // Validates a reserved param value and returns what to store, or null if it does not validate
+    // (meaning the "&<key>=" was actually text inside an enclosing value, not a real parameter).
+    @Nullable
+    private Object validateReservedValue(@NonNull String key, @NonNull String value) {
+        switch (key) {
+            case "event":
+                try {
+                    return new JSONArray(value);
+                } catch (JSONException e) {
+                    return null;
+                }
+            case "resize_me":
+                try {
+                    return new JSONObject(value);
+                } catch (JSONException e) {
+                    return null;
+                }
+            case "close":
+                return "0".equals(value) || "1".equals(value) ? value : null;
+            case "action":
+                return "event".equals(value) || "link".equals(value) || "resize_me".equals(value) ? value : null;
+            case "link":
+                return hasUriScheme(value) ? value : null;
+            default:
+                return null;
+        }
+    }
+
+    // True if value begins with a URI scheme (ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"), which
+    // covers http(s) URLs and custom-scheme deeplinks. The server prepends "https://" to schemeless
+    // links, so a valid link value always carries a scheme.
+    private static boolean hasUriScheme(@NonNull String value) {
+        int colon = value.indexOf(':');
+        if (colon <= 0) {
+            return false;
+        }
+        for (int i = 0; i < colon; i++) {
+            char c = value.charAt(i);
+            boolean ok = (i == 0) ? Character.isLetter(c)
+                : (Character.isLetterOrDigit(c) || c == '+' || c == '-' || c == '.');
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private void recalculateSafeAreaOffsets(@NonNull Activity activity) {
@@ -900,19 +1242,31 @@ class ContentOverlayView extends FrameLayout {
 
     @SuppressLint("SetJavaScriptEnabled")
     private WebView createWebView(@NonNull Activity activity, @NonNull TransparentActivityConfig config) {
-        WebView wv = new CountlyWebView(activity);
+        // WebView's mContext must not retain the constructing activity, since the overlay
+        // (and its WebView) outlives activity transitions. Activity-specific operations route
+        // through currentHostActivity. See resolveOverlayContext for the API 31+ UI-context handling.
+        WebView wv = new CountlyWebView(resolveOverlayContext(activity));
         wv.setVisibility(View.INVISIBLE);
         LayoutParams webLayoutParams = new LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         wv.setLayoutParams(webLayoutParams);
 
         wv.setBackgroundColor(Color.TRANSPARENT);
-        wv.getSettings().setJavaScriptEnabled(true);
-        wv.getSettings().setCacheMode(WebSettings.LOAD_NO_CACHE);
+
+        WebSettings settings = wv.getSettings();
+        settings.setJavaScriptEnabled(true); // required for interactive content
+        settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+
+        // Security hardening (defense-in-depth). The overlay only ever loads server-issued HTTPS
+        // content, so disabling local file/content access closes the local-file exfiltration vector
+        // without affecting legitimate content. Sub-resource scheme restrictions are enforced in
+        // CountlyWebViewClient. Shared with the feedback/ratings WebViews via Utils.
+        Utils.applyWebViewSecurityDefaults(settings);
+
         wv.clearCache(true);
         wv.clearHistory();
 
-        CountlyWebViewClient client = new CountlyWebViewClient();
+        CountlyWebViewClient client = new CountlyWebViewClient(allowedLinkSchemes);
         webViewClient = client;
         client.registerWebViewUrlListener((url, webView) -> {
             if (url.startsWith(Utils.COMM_URL)) {
@@ -924,9 +1278,7 @@ class ContentOverlayView extends FrameLayout {
             }
 
             if (url.endsWith("cly_x_int=1")) {
-                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                getContext().startActivity(intent);
+                startSafeExternalIntent(url);
                 return true;
             }
 

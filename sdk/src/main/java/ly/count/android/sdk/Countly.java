@@ -47,7 +47,7 @@ import java.util.concurrent.TimeUnit;
  */
 public class Countly {
 
-    private final String DEFAULT_COUNTLY_SDK_VERSION_STRING = "26.1.1";
+    private final String DEFAULT_COUNTLY_SDK_VERSION_STRING = "26.1.5";
     /**
      * Used as request meta data on every request
      */
@@ -140,6 +140,38 @@ public class Countly {
         static final Countly instance = new Countly();
     }
 
+    // Test support only (default OFF, never enabled in production): instrumented tests create many
+    // detached "new Countly().init(...)" instances but usually halt only the singleton, so each
+    // detached instance keeps its session-update timer running and leaks 'onTimer' ticks into the
+    // shared store during later tests. When tracking is enabled, each initialized instance is
+    // recorded here so the test runner can halt whatever a test left behind between tests. Guarded by
+    // 'instanceTrackingForTests' so there is zero cost and no behavior change for normal apps.
+    static volatile boolean instanceTrackingForTests = false;
+    static final java.util.List<Countly> trackedInstancesForTests = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    // Test support only (null in production): overrides the process foreground/background detection.
+    // Instrumented tests share one process, and ProcessLifecycleOwner keeps reporting "started" for a
+    // while after a prior test's Activity stops (its ~700ms debounce), so a later test that inits
+    // without injecting its own lifecycle observer would non-deterministically be seen as foreground
+    // and auto-begin a session. The test runner resets this to a deterministic default between tests;
+    // a test that needs foreground still injects its own CountlyConfig.lifecycleObserver, which is
+    // consulted directly and bypasses this override.
+    static volatile Boolean lifecycleStateOverrideForTests = null;
+
+    /** Halts every tracked instance still initialized and clears the registry. Test support only. */
+    static void haltTrackedInstances() {
+        for (Countly c : trackedInstancesForTests) {
+            if (c != null && c.isInitialized()) {
+                try {
+                    c.halt();
+                } catch (Throwable ignored) {
+                    // a best-effort cleanup between tests must never fail the run
+                }
+            }
+        }
+        trackedInstancesForTests.clear();
+    }
+
     ConnectionQueue connectionQueue_;
     private ScheduledExecutorService timerService_;
     private ScheduledFuture<?> timerFuture = null;
@@ -157,6 +189,9 @@ public class Countly {
     //d - regular SDK internals
     //v - spammy SDK internals
     private boolean enableLogging_;
+    // when true, console logging is kept off because the host app is a production build
+    // and the SDK was configured to disable logging in production
+    private boolean loggingForcedOffForProduction = false;
     Context context_;
 
     //Internal modules for functionality grouping
@@ -275,6 +310,9 @@ public class Countly {
         if (config == null) {
             throw new IllegalArgumentException("Can't init SDK with 'null' config");
         }
+
+        //determine whether console logging must stay off for production builds before any logging call
+        loggingForcedOffForProduction = shouldForceLoggingOffForProduction(config);
 
         //enable logging
         if (config.loggingEnabled) {
@@ -680,7 +718,7 @@ public class Countly {
             connectionQueue_.deviceInfo = config.deviceInfo;
             connectionQueue_.pcc = config.pcc;
             connectionQueue_.setStorageProvider(config.storageProvider);
-            connectionQueue_.setupSSLContext();
+            connectionQueue_.setupSSLSocketFactory(config.customSSLSocketFactory);
             connectionQueue_.setBaseInfoProvider(config.baseInfoProvider);
             connectionQueue_.setDeviceId(config.deviceIdProvider);
             connectionQueue_.setRequestHeaderCustomValues(requestHeaderCustomValues);
@@ -710,6 +748,12 @@ public class Countly {
 
             sdkIsInitialised = true;
             //AFTER THIS POINT THE SDK IS COUNTED AS INITIALISED
+
+            if (instanceTrackingForTests) {
+                // Test support only: remember this instance so the test runner can halt it (and stop
+                // its leaked session-update timer) after the test that created it finishes.
+                trackedInstancesForTests.add(this);
+            }
             //set global application listeners
             if (config.application != null) {
                 L.d("[Countly] Calling registerActivityLifecycleCallbacks");
@@ -783,9 +827,9 @@ public class Countly {
                         if (L.logEnabled()) {
                             L.d("[Countly] onActivityDestroyed, " + activity.getClass().getSimpleName());
                         }
-                        //for (ModuleBase module : modules) {
-                        //    module.callbackOnActivityDestroyed(activity);
-                        //}
+                        for (ModuleBase module : modules) {
+                            module.onActivityDestroyed(activity);
+                        }
                     }
                 });
 
@@ -809,6 +853,28 @@ public class Countly {
                 L.d("[Countly] SDK detects that the app is in the foreground. Increasing the activity counter and setting the foreground state.");
                 activityCount_++;
                 config.deviceInfo.inForeground();
+            }
+
+            // Seed modules with the current activity if the app is already in the foreground.
+            // This handles frameworks (Flutter, React Native) and single-activity apps where
+            // the host activity is already started before the SDK registers its lifecycle callbacks.
+            // Priority: explicit initialActivity from config, then ContentProvider-tracked activity.
+            Activity seedActivity = null;
+            if (config.initialActivity != null && !config.initialActivity.isFinishing()) {
+                seedActivity = config.initialActivity;
+                config.initialActivity = null;
+            } else {
+                Activity holderActivity = CountlyActivityHolder.getInstance().getActivity();
+                if (holderActivity != null && !holderActivity.isFinishing()) {
+                    seedActivity = holderActivity;
+                }
+            }
+
+            if (seedActivity != null) {
+                L.d("[Countly] Seeding modules with initial activity: [" + seedActivity.getClass().getSimpleName() + "]");
+                for (ModuleBase module : modules) {
+                    module.onInitialActivitySeeded(seedActivity);
+                }
             }
 
             L.i("[Init] About to call module 'initFinished'");
@@ -840,6 +906,9 @@ public class Countly {
     }
 
     boolean lifecycleStateAtLeastStartedInternal() {
+        if (lifecycleStateOverrideForTests != null) {
+            return lifecycleStateOverrideForTests;
+        }
         return ProcessLifecycleOwner.get().getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.STARTED);
     }
 
@@ -961,6 +1030,7 @@ public class Countly {
         moduleContent = null;
 
         // Reset configuration values that may have been changed during runtime
+        loggingForcedOffForProduction = false;
         EVENT_QUEUE_SIZE_THRESHOLD = 100;
 
         COUNTLY_SDK_VERSION_STRING = DEFAULT_COUNTLY_SDK_VERSION_STRING;
@@ -994,9 +1064,9 @@ public class Countly {
                 moduleConfiguration.fetchIfTimeIsUpForFetchingServerConfig();
             }
             //if we open the first activity
-            //and we are not using manual session control,
+            //and automatic session tracking is active (resolved through the SBS precedence chain),
             //begin a session
-            if (moduleSessions != null && !moduleSessions.manualSessionControlEnabled) {
+            if (moduleSessions != null && moduleSessions.automaticSessionTrackingEnabled()) {
                 moduleSessions.beginSessionInternal();
             }
         }
@@ -1019,8 +1089,8 @@ public class Countly {
         }
 
         --activityCount_;
-        if (activityCount_ == 0 && moduleSessions != null && !moduleSessions.manualSessionControlEnabled) {
-            // if we don't use manual session control
+        if (activityCount_ == 0 && moduleSessions != null && moduleSessions.automaticSessionTrackingEnabled()) {
+            // if automatic session tracking is active
             // Called when final Activity is stopped.
             // Sends an end session event to the server, also sends any unsent custom events.
             moduleSessions.endSessionInternal();
@@ -1105,10 +1175,10 @@ public class Countly {
 
         if (isInitialized()) {
             final boolean appIsInForeground = activityCount_ > 0;
-            if (appIsInForeground && !moduleSessions.manualSessionControlEnabled) {
+            if (appIsInForeground && moduleSessions.automaticSessionTrackingEnabled()) {
                 //if we have automatic session control and we are in the foreground, record an update
                 moduleSessions.updateSessionInternal();
-            } else if (moduleSessions.manualSessionControlEnabled && moduleSessions.manualSessionControlHybridModeEnabled && moduleSessions.sessionIsRunning()) {
+            } else if (!moduleSessions.automaticSessionTrackingEnabled() && moduleSessions.manualSessionControlHybridModeEnabled && moduleSessions.sessionIsRunning()) {
                 // if we are in manual session control mode with hybrid sessions enabled (SDK takes care of update requests) and there is a session running,
                 // let's create the update request
                 moduleSessions.updateSessionInternal();
@@ -1158,8 +1228,34 @@ public class Countly {
     }
 
     public void setLoggingEnabled(final boolean enableLogging) {
+        if (enableLogging && loggingForcedOffForProduction) {
+            //logging is suppressed for production builds, keep console output off
+            enableLogging_ = false;
+            return;
+        }
         enableLogging_ = enableLogging;
         L.d("Enabling logging");
+    }
+
+    /**
+     * Decide whether the SDK must keep console logging off because the host app is a
+     * production (non-debuggable) build and logging-in-production was disabled in config.
+     *
+     * @param config the provided init configuration
+     * @return true if console logging must be forced off
+     */
+    private boolean shouldForceLoggingOffForProduction(@NonNull CountlyConfig config) {
+        if (!config.disableSDKLoggingInProduction) {
+            return false;
+        }
+
+        Context context = config.context != null ? config.context : config.application;
+        if (context == null) {
+            //without a context we can not tell the build type, so do not force anything off
+            return false;
+        }
+
+        return !Utils.isAppInDebuggableMode(context);
     }
 
     /**
